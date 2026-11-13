@@ -17,10 +17,11 @@
     "./message-schema": "./dist/generated/agent-contract.json"
   },
   "scripts": {
-    "build": "tsc && esbuild src/index.ts --bundle --format=esm --platform=browser --target=es2022 --packages=external --outfile=dist/index.js && node scripts/copy-schema.mjs",
+    "build": "npm run check:schema && tsc && esbuild src/index.ts --bundle --format=esm --platform=browser --target=es2022 --packages=external --outfile=dist/index.js && node scripts/copy-schema.mjs",
     "typecheck": "tsc --noEmit",
     "prepack": "npm run build",
-    "test": "node tests/system/installed-client.mjs"
+    "test": "node tests/system/installed-client.mjs",
+    "check:schema": "node scripts/check-schema.mjs"
   },
   "dependencies": {
     "ajv": "8.20.0",
@@ -30,8 +31,10 @@
   "devDependencies": {
     "@types/node": "26.6.5",
     "esbuild": "0.28.2",
-    "typescript": "7.0.2",
-    "ws": "8.19.0"
+    "typescript": "5.9.3",
+    "ws": "8.19.0",
+    "openapi-typescript": "7.13.0",
+    "oxfmt": "0.74.0"
   },
   "engines": {
     "node": ">=24"

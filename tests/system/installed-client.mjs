@@ -32,7 +32,7 @@ const connection: typeof AideLink = AideLink
 void message; void invalid; void connection
 `)
   execFileSync(new URL('../../node_modules/.bin/tsc', import.meta.url).pathname, [
-    '--ignoreConfig', '--noEmit', '--strict', '--skipLibCheck', '--target', 'ES2022',
+    '--noEmit', '--strict', '--skipLibCheck', '--target', 'ES2022',
     '--module', 'ESNext', '--moduleResolution', 'bundler', 'consumer.ts',
   ], { cwd: scratch, stdio: 'pipe' })
   const { AideLink, RelayError } = await import(pathToFileURL(join(scratch, 'node_modules/@softmax-universe/aide/dist/index.js')))
