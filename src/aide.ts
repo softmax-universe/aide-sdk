@@ -1,5 +1,5 @@
 /**
- * The browser end of the AIDE 1.0.0 relay (https://softmax.com/docs/aide): JSON-RPC 2.0 over one WebSocket per chat,
+ * The client end of the AIDE 1.0.0 relay (https://softmax.com/docs/aide): JSON-RPC 2.0 over one WebSocket per chat,
  * replies correlated by request id, and the few result and notification shapes the chat reads. The relay validates
  * every frame against the published contract; the parses here only narrow what the views use.
  */
@@ -44,7 +44,26 @@ function inferenceUnavailableMessage(reason: string | null, until: string | null
   }
 }
 
-export type PendingStorage = Pick<Storage, 'getItem' | 'setItem' | 'removeItem' | 'key' | 'length'>
+/** Synchronous host-owned storage. Browser Storage satisfies this interface without an adapter. */
+export interface PendingStorage {
+  getItem(key: string): string | null
+  setItem(key: string, value: string): void
+  removeItem(key: string): void
+  key(index: number): string | null
+  readonly length: number
+}
+
+/** The text WebSocket operations used by the relay client; no DOM types are required. */
+export interface AideWebSocket {
+  addEventListener(type: 'message', listener: (event: { data: unknown }) => void): void
+  addEventListener(type: 'close', listener: (event: { code: number }) => void): void
+  addEventListener(type: 'error', listener: () => void): void
+  send(data: string): void
+  close(code?: number): void
+}
+
+/** Called for every connection, including reconnects. */
+export type AideWebSocketFactory = (url: string, protocol: string) => AideWebSocket
 
 /** `Promise.withResolvers`, which the embedding sites' browser targets predate. */
 export function resolvers<T>() {
@@ -301,7 +320,7 @@ const reverseRequest = z.object({ id: z.uuid(), method: z.string() })
 
 /** One relay connection. Its requests fail with `transport_unavailable` (outcome unknown) when it closes. */
 class AideSocket {
-  private readonly socket: WebSocket
+  private readonly socket: AideWebSocket
   private readonly pending = new Map<string, { promise: Promise<unknown>; settle: (reply: unknown) => void }>()
   private bindingSeen = resolvers<void>()
   readonly bound = this.bindingSeen.promise
@@ -310,10 +329,16 @@ class AideSocket {
   private readonly ended = resolvers<RelayError>()
   readonly closed = this.ended.promise
 
-  constructor(url: string, onNotification: (notification: AideNotification) => void) {
-    this.socket = new WebSocket(url, 'aide.1.0.0')
+  constructor(
+    url: string,
+    onNotification: (notification: AideNotification) => void,
+    createWebSocket: AideWebSocketFactory
+  ) {
+    this.socket = createWebSocket(url, 'aide.1.0.0')
+    // Transport errors also close the socket; close owns rejection and recovery. Node transports require a listener.
+    this.socket.addEventListener('error', () => {})
     let bound = false
-    this.socket.onmessage = (event: MessageEvent) => {
+    this.socket.addEventListener('message', (event) => {
       const frame: unknown = JSON.parse(z.string().parse(event.data))
       if (!bound) {
         this.maxMessageBytes = binding.parse(frame).binding.max_message_bytes
@@ -326,24 +351,28 @@ class AideSocket {
         .loose()
         .parse(frame)
       if ('method' in parsed && 'id' in parsed) {
-        // Browser control (`browser.snapshot`, `browser.act`) is not offered by this frontend.
+        // Browser control (`browser.snapshot`, `browser.act`) is not offered by this client.
         this.send({
           jsonrpc: '2.0',
           id: reverseRequest.parse(parsed).id,
-          error: { code: -32000, message: 'This page does not offer browser control.', data: { code: 'unsupported' } },
+          error: {
+            code: -32000,
+            message: 'This client does not offer browser control.',
+            data: { code: 'unsupported' },
+          },
         })
       } else if ('method' in parsed) {
-        // A method this page does not know is a hint it does not read.
+        // A method this client does not know is a hint it does not read.
         if (notificationMethods.has(z.object({ method: z.string() }).parse(parsed).method))
           onNotification(notification.parse(parsed))
       } else {
         const reply = 'error' in parsed ? errorReply.parse(parsed) : successReply.parse(parsed)
-        // A null id answers a frame the relay could not read; nothing this page sent is unreadable.
+        // A null id answers a frame the relay could not read; nothing this client sent is unreadable.
         if (reply.id === null) throw new RelayError('invalid', `The relay refused a frame: ${JSON.stringify(reply)}`)
         this.pending.get(reply.id)?.settle(reply)
       }
-    }
-    this.socket.onclose = (event: CloseEvent) => {
+    })
+    this.socket.addEventListener('close', (event) => {
       const error = new RelayError(
         'transport_unavailable',
         'The connection to your workspace was lost. Your request has not been discarded.',
@@ -353,7 +382,7 @@ class AideSocket {
       this.bindingSeen.reject(error)
       this.ended.resolve(error)
       for (const { settle } of this.pending.values()) settle(error)
-    }
+    })
   }
 
   close() {
@@ -439,7 +468,8 @@ export class AideLink {
       onGone: () => void
       /** The refusal request `id` waits out before its next delivery; undefined once it is answered or refused. */
       onRetry: (id: string, refusal: RelayError | undefined) => void
-    }
+    },
+    private readonly createWebSocket: AideWebSocketFactory = (url, protocol) => new WebSocket(url, protocol)
   ) {
     signal.throwIfAborted()
     signal.addEventListener('abort', () => this.ready.reject(signal.reason), { once: true })
@@ -452,7 +482,7 @@ export class AideLink {
       for (let delay = 1000; !this.signal.aborted; delay = Math.min(delay * 2, 30_000)) {
         const url = await this.prepareUrl()
         this.signal.throwIfAborted()
-        const socket = new AideSocket(url, this.handlers.onNotification)
+        const socket = new AideSocket(url, this.handlers.onNotification, this.createWebSocket)
         const close = () => socket.close()
         this.signal.addEventListener('abort', close, { once: true })
         const bound = await socket.bound.then(
@@ -467,8 +497,11 @@ export class AideLink {
         const lost = await socket.closed
         this.signal.removeEventListener('abort', close)
         if (this.signal.aborted) return
-        this.ready = resolvers<AideSocket>()
-        this.ready.promise.catch(() => {})
+        // Before the first binding, callers still wait on this promise across failed connection attempts.
+        if (bound) {
+          this.ready = resolvers<AideSocket>()
+          this.ready.promise.catch(() => {})
+        }
         this.handlers.onLost(lost)
         await new Promise<void>((resolve) => {
           const resume = () => {
@@ -547,7 +580,7 @@ export class AideLink {
   }
 }
 
-/** The `chat.send` params this page keeps until the workspace accepts them, in their delivery order. */
+/** The `chat.send` params the host keeps until the workspace accepts them, in their delivery order. */
 const savedSend = z.object({
   /** The `session.open` id of a chat that had no session when it was sent. */
   open: z.uuid().optional(),
@@ -566,7 +599,7 @@ export type SavedSend = z.infer<typeof savedSend>
 /** Under the workspace's own prefix, so a reset forgets them with everything else kept for it. */
 const outboxPrefix = (workspaceId: string) => `ide:${workspaceId}:aide-outbox:`
 
-/** Sends kept in `localStorage` by request id from before their first delivery until the workspace accepts them. */
+/** Sends kept in host storage by request id from before their first delivery until the workspace accepts them. */
 export const outbox = {
   read(storage: PendingStorage, workspaceId: string, requestId: string) {
     const saved = storage.getItem(outboxPrefix(workspaceId) + requestId)

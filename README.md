@@ -1,12 +1,33 @@
-# AIDE browser SDK
+# AIDE TypeScript SDK
 
-A standalone browser client for the Softmax-hosted AIDE 1.0.0 relay. The Softmax frontend consumes this package through
+A standalone TypeScript client for the Softmax-hosted AIDE 1.0.0 relay. The Softmax frontend consumes this package through
 its public entry point. It has no React, IDE, Observatory, or monorepo dependency.
 
 This initial extraction owns the WebSocket connection, request correlation, bounded retries with stable request IDs,
 validated responses and notifications, user-message schemas, and the persistent chat outbox. It preserves the current
 frontend's protocol and storage format. The host owns sign-in, workspace selection, chat presentation, and permission
 checks on the server. This package does not grant access to a workspace.
+
+## Runtimes
+
+The core has no DOM, React, cookie, or browser-storage dependency. It uses standard JavaScript APIs:
+`WebSocket`, `AbortController`/`AbortSignal`, `TextEncoder`, `crypto.randomUUID`, and timers.
+Modern browsers and Node 24+ provide these APIs. Other JavaScript runtimes need equivalent APIs; they are not yet
+verified. Native clients in other languages can implement the relay protocol, but cannot directly import TypeScript.
+
+`AideLink` defaults to the runtime's global `WebSocket`. Its optional fourth argument supplies a socket factory:
+
+```ts
+import WebSocket from 'ws'
+import { AideLink } from '@softmax-universe/aide'
+
+const link = new AideLink(prepareUrl, lifetime.signal, handlers, (url, protocol) => new WebSocket(url, protocol))
+```
+
+The factory runs on every reconnect and must return a connecting text WebSocket implementing `AideWebSocket`.
+Authentication remains host-owned; changing the socket implementation does not grant workspace access.
+The outbox accepts a host-provided `PendingStorage` implementation. Browser `localStorage` already satisfies it;
+non-browser hosts can supply their own synchronous key/value storage with the same durability requirements.
 
 ## Connect
 
@@ -66,8 +87,9 @@ npm test
 npm pack
 ```
 
-The installed-package test packs the release, installs it outside this checkout, and exercises a real WebSocket peer:
-binding, notifications, rejected requests, interrupted delivery and retry identity. The peer is a protocol fixture,
+The installed-package test packs the release, installs it outside this checkout, typechecks without DOM libraries,
+and exercises a real WebSocket peer with both native Node WebSocket and an injected `ws` client:
+failed-handshake recovery, binding, notifications, rejected requests, interrupted delivery and retry identity. The peer is a protocol fixture,
 not an AIDE workspace; this test does not establish hosted authentication or model execution.
 
 ## Origin and publication

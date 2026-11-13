@@ -7,32 +7,43 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { once } from 'node:events'
-import { WebSocketServer } from 'ws'
+import WebSocket, { WebSocketServer } from 'ws'
+
+const customSocket = process.argv.includes('--custom-websocket')
+// Ensure the injected transport works when no global WebSocket exists.
+if (customSocket) delete globalThis.WebSocket
 
 const root = new URL('../../', import.meta.url)
 const scratch = mkdtempSync(join(tmpdir(), 'aide-installed-'))
 const lifetime = new AbortController()
 const deadline = setTimeout(() => lifetime.abort(new Error('System test exceeded 90 seconds')), 90_000)
-const server = new WebSocketServer({ port: 0, host: '127.0.0.1', handleProtocols: () => 'aide.1.0.0' })
+let handshakes = 0
+const server = new WebSocketServer({
+  port: 0, host: '127.0.0.1', handleProtocols: () => 'aide.1.0.0',
+  // A failed upgrade must recover without crashing a native client's process.
+  verifyClient: () => ++handshakes > 1,
+})
 let running
 try {
   const packed = JSON.parse(execFileSync('npm', ['pack', '--json', '--pack-destination', scratch], { cwd: root, encoding: 'utf8' }))
   writeFileSync(join(scratch, 'package.json'), JSON.stringify({ type: 'module', dependencies: {
     '@softmax-universe/aide': `file:${join(scratch, packed[0].filename)}`,
+    '@types/node': '26.6.5',
   } }))
   execFileSync('npm', ['install', '--ignore-scripts', '--no-audit', '--no-fund', '--cache', '/tmp/aide-sdk-npm-cache'], {
     cwd: scratch, stdio: 'pipe',
   })
   writeFileSync(join(scratch, 'consumer.ts'), `
-import { AideLink, type UserMessage } from '@softmax-universe/aide'
+import { AideLink, type AideWebSocketFactory, type UserMessage } from '@softmax-universe/aide'
 const message: UserMessage = { role: 'user', content: 'Hello' }
 // @ts-expect-error A user message cannot impersonate a system instruction.
 const invalid: UserMessage = { role: 'system', content: 'No' }
 const connection: typeof AideLink = AideLink
-void message; void invalid; void connection
+const createSocket: AideWebSocketFactory = (url, protocol) => new WebSocket(url, protocol)
+void message; void invalid; void connection; void createSocket
 `)
   execFileSync(new URL('../../node_modules/.bin/tsc', import.meta.url).pathname, [
-    '--noEmit', '--strict', '--skipLibCheck', '--target', 'ES2022',
+    '--noEmit', '--strict', '--lib', 'ES2023', '--types', 'node', '--target', 'ES2022',
     '--module', 'ESNext', '--moduleResolution', 'bundler', 'consumer.ts',
   ], { cwd: scratch, stdio: 'pipe' })
   const { AideLink, RelayError } = await import(pathToFileURL(join(scratch, 'node_modules/@softmax-universe/aide/dist/index.js')))
@@ -43,7 +54,8 @@ void message; void invalid; void connection
   const reverseReply = Promise.withResolvers()
   const notification = Promise.withResolvers()
   const reverseId = crypto.randomUUID()
-  server.on('connection', socket => {
+  server.on('connection', (socket, request) => {
+    assert.equal(request.headers['x-aide-test-client'], customSocket ? 'native' : undefined)
     bindings++
     const send = frame => socket.send(JSON.stringify(frame))
     send({ binding: { frontend_id: crypto.randomUUID(), version: '1.0.0', max_message_bytes: 262144 } })
@@ -79,7 +91,7 @@ void message; void invalid; void connection
   const link = new AideLink(async () => `ws://127.0.0.1:${server.address().port}`, lifetime.signal, {
     onNotification: event => notification.resolve(event),
     onBound: () => {}, onLost: () => {}, onGone: () => assert.fail('Workspace was not retired'), onRetry: () => {},
-  })
+  }, customSocket ? (url, protocol) => new WebSocket(url, protocol, { headers: { 'x-aide-test-client': 'native' } }) : undefined)
   running = link.run()
   const id = crypto.randomUUID()
   const result = await link.call('chat.send', {
@@ -96,7 +108,7 @@ void message; void invalid; void connection
   await assert.rejects(link.call('chat.cancel', { request_id: id }), error => error instanceof RelayError && error.kind === 'paused')
   lifetime.abort()
   await running
-  console.log('PASS installed SDK: bind, notifications, unsupported reverse request, lost-ack recovery, typed refusal, disconnect')
+  console.log(customSocket ? 'Injected ws:' : 'Native WebSocket:', 'PASS installed SDK: bind, notifications, unsupported reverse request, lost-ack recovery, typed refusal, disconnect')
 } finally {
   clearTimeout(deadline)
   lifetime.abort()
