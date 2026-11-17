@@ -4,7 +4,8 @@ A standalone TypeScript client for the Softmax-hosted AIDE 1.0.0 relay. The Soft
 its public entry point. It has no React, IDE, Observatory, or monorepo dependency.
 
 This initial extraction owns the WebSocket connection, request correlation, bounded retries with stable request IDs,
-validated responses and notifications, user-message schemas, and the persistent chat outbox. It preserves the current
+validated responses and notifications, answers to AIDE's own requests, user-message schemas, and the persistent chat
+outbox. It preserves the current
 frontend's protocol and storage format. The host owns sign-in, workspace selection, chat presentation, and permission
 checks on the server. This package does not grant access to a workspace.
 
@@ -74,7 +75,56 @@ The `ide:` storage prefix is retained because existing installed frontends alrea
 
 The initial `call` interface validates result shapes but accepts an object for parameters, matching the extracted
 consumer. Request-specific generated types, arbitrary-site OAuth grants, and the standalone Orbi UI remain delivery
-work. Reverse browser-control requests return `unsupported` until the site-capability phase.
+work.
+
+## Scope
+
+Every request except the relay's own `aide.presence` names the workspace or Coworld it concerns:
+`{ scope: 'workspace', coworld: null, league: null }` or `{ scope: 'coworld', coworld, league }`.
+Send `scope` in the params of every `call`; on `state.list` it is an optional filter. Notifications and message records carry it as an optional field,
+because earlier runtimes leave it out.
+
+`session.open` accepts an optional `source`: `'user'` for a person's chat (the default) or `'surface'` for a session
+whose messages the frontend writes itself. The session returns it as `source`.
+
+## Requests from AIDE
+
+AIDE also makes requests of the frontend. Pass a handler for each one the host supports in `onRequest`:
+
+```ts
+const link = new AideLink(prepareUrl, lifetime.signal, {
+  ...handlers,
+  onRequest: {
+    // Take the question now; send the answer later, or never.
+    'clarification.request': ({ prompt, scope }, id) => {
+      showQuestion(prompt, answer => link.call('clarification.response', { request_id: id, answer, scope }))
+      return { accepted: true }
+    },
+    // Apply an action AIDE asks of this frontend's own state. The keys of `data` are the host's to define.
+    'surface.act': ({ data }) => ({ data: applyAction(data) }),
+    // Deploy policy source AIDE wrote. Never run it in the page.
+    'policy.create': async ({ name, blob }) => ({ name, version: await deployPolicy(name, blob.text) }),
+  },
+})
+```
+
+| Request | Params | Result |
+| --- | --- | --- |
+| `surface.act` | `{ scope, data }` | `{ data }`, where `{}` means nothing to say |
+| `clarification.request` | `{ prompt, scope, session_id? }` | `{ accepted: true }` |
+| `policy.create`, `policy.update` | `{ name, scope, blob: { kind: 'text', text } }` | `{ name, version }` |
+
+A handler returns the result or throws a `RelayError` whose `kind` is the refusal: `forbidden` when the user
+declines, `conflict` for a `policy.create` of a held name, `not_found` for a `policy.update` of an unknown one.
+A request without a handler is answered `unsupported`, as are the browser-control requests (`browser.snapshot`,
+`browser.act`), which this client does not offer. Any other error a handler throws is answered as an internal error
+and thrown again for the host to see.
+
+The frontend reports changes in its own state with `link.call('surface.event', { scope, data })`, which resolves to
+AIDE's `{ data }`. Coalesce frequent observations: each one counts toward the relay's 128 pending requests.
+
+Clarification questions that arrive this way never appear in a session's `pending` list and hold no work. The
+`clarification` kind of pending input is deprecated; a frontend still answers one it receives with `input.respond`.
 
 ## Build and verify
 
@@ -89,13 +139,15 @@ npm pack
 
 The installed-package test packs the release, installs it outside this checkout, typechecks without DOM libraries,
 and exercises a real WebSocket peer with both native Node WebSocket and an injected `ws` client:
-failed-handshake recovery, binding, notifications, rejected requests, interrupted delivery and retry identity. The peer is a protocol fixture,
+failed-handshake recovery, binding, notifications, rejected requests, answered and refused requests from AIDE,
+interrupted delivery and retry identity. The peer is a protocol fixture,
 not an AIDE workspace; this test does not establish hosted authentication or model execution.
 
 ## Origin and publication
 
 Extracted from `softmax-universe/softmax` revision `c1aca35df0`, from
-`packages/softmax-ide/lib/relay/{aide,agent-contract}.ts`. OpenAI message schemas retain their upstream license in
+`packages/softmax-ide/lib/relay/{aide,agent-contract}.ts`. It follows the published AIDE 1.0.0 contract
+(`workspaces/web/docs/public/static/aide/1.0.0/` in that repository) as of revision `f4900b7604`. OpenAI message schemas retain their upstream license in
 `OPENAI-LICENSE.txt`. This repository is initially private; no public distribution or license grant is implied.
 
 The full first delivery milestone additionally requires the current frontend and an independently installed Orbi demo

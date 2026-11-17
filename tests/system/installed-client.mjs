@@ -34,13 +34,18 @@ try {
     cwd: scratch, stdio: 'pipe',
   })
   writeFileSync(join(scratch, 'consumer.ts'), `
-import { AideLink, type AideWebSocketFactory, type UserMessage } from '@softmax-universe/aide'
+import { AideLink, type AideRequestHandlers, type AideWebSocketFactory, type UserMessage } from '@softmax-universe/aide'
 const message: UserMessage = { role: 'user', content: 'Hello' }
 // @ts-expect-error A user message cannot impersonate a system instruction.
 const invalid: UserMessage = { role: 'system', content: 'No' }
 const connection: typeof AideLink = AideLink
 const createSocket: AideWebSocketFactory = (url, protocol) => new WebSocket(url, protocol)
-void message; void invalid; void connection; void createSocket
+const answers: AideRequestHandlers = {
+  'policy.create': policy => ({ name: policy.name, version: policy.blob.text.length }),
+  // @ts-expect-error Taking a question is answered with accepted, not with the answer.
+  'clarification.request': question => ({ answer: question.prompt }),
+}
+void message; void invalid; void connection; void createSocket; void answers
 `)
   execFileSync(new URL('../../node_modules/.bin/tsc', import.meta.url).pathname, [
     '--noEmit', '--strict', '--lib', 'ES2023', '--types', 'node', '--target', 'ES2022',
@@ -54,6 +59,12 @@ void message; void invalid; void connection; void createSocket
   const reverseReply = Promise.withResolvers()
   const notification = Promise.withResolvers()
   const reverseId = crypto.randomUUID()
+  const scope = { scope: 'coworld', coworld: 'example-coworld', league: 'example-league' }
+  const questionId = crypto.randomUUID()
+  const policyId = crypto.randomUUID()
+  const asked = Promise.withResolvers()
+  const questionTaken = Promise.withResolvers()
+  const policyRefused = Promise.withResolvers()
   server.on('connection', (socket, request) => {
     assert.equal(request.headers['x-aide-test-client'], customSocket ? 'native' : undefined)
     bindings++
@@ -61,8 +72,23 @@ void message; void invalid; void connection; void createSocket
     send({ binding: { frontend_id: crypto.randomUUID(), version: '1.0.0', max_message_bytes: 262144 } })
     send({ jsonrpc: '2.0', method: 'aide.presence', params: { present: true } })
     send({ jsonrpc: '2.0', id: reverseId, method: 'browser.snapshot', params: {} })
+    // The first connection is closed under the client, so requests of the frontend go to the one that stays.
+    if (bindings === 2) {
+      send({ jsonrpc: '2.0', id: questionId, method: 'clarification.request', params: { prompt: 'Which league?', scope } })
+      send({ jsonrpc: '2.0', id: policyId, method: 'policy.create', params: { name: 'collector', scope, blob: { kind: 'text', text: 'pass' } } })
+    }
     socket.on('message', bytes => {
       const frame = JSON.parse(bytes.toString())
+      if (frame.id === questionId) {
+        assert.deepEqual(frame.result, { accepted: true })
+        questionTaken.resolve()
+        return
+      }
+      if (frame.id === policyId) {
+        assert.deepEqual(frame.error, { code: -32000, message: 'Declined', data: { code: 'forbidden' } })
+        policyRefused.resolve()
+        return
+      }
       if ('error' in frame) {
         assert.equal(frame.id, reverseId)
         assert.equal(frame.error.data.code, 'unsupported')
@@ -72,6 +98,15 @@ void message; void invalid; void connection; void createSocket
       assert.equal(frame.jsonrpc, '2.0')
       if (frame.method === 'chat.cancel') {
         send({ jsonrpc: '2.0', id: frame.id, error: { code: -32000, message: 'Owner paused the workspace', data: { code: 'paused' } } })
+        return
+      }
+      if (frame.method === 'clarification.response') {
+        assert.deepEqual(frame.params, { request_id: questionId, answer: 'The autumn league.', scope })
+        send({ jsonrpc: '2.0', id: frame.id, result: { applied: true } })
+        return
+      }
+      if (frame.method === 'surface.event') {
+        send({ jsonrpc: '2.0', id: frame.id, result: { data: { seen: frame.params.data.kind } } })
         return
       }
       assert.equal(frame.method, 'chat.send')
@@ -91,6 +126,15 @@ void message; void invalid; void connection; void createSocket
   const link = new AideLink(async () => `ws://127.0.0.1:${server.address().port}`, lifetime.signal, {
     onNotification: event => notification.resolve(event),
     onBound: () => {}, onLost: () => {}, onGone: () => assert.fail('Workspace was not retired'), onRetry: () => {},
+    onRequest: {
+      'clarification.request': (params, id) => {
+        asked.resolve({ params, id })
+        return { accepted: true }
+      },
+      'policy.create': async () => {
+        throw new RelayError('forbidden', 'Declined')
+      },
+    },
   }, customSocket ? (url, protocol) => new WebSocket(url, protocol, { headers: { 'x-aide-test-client': 'native' } }) : undefined)
   running = link.run()
   const id = crypto.randomUUID()
@@ -105,10 +149,18 @@ void message; void invalid; void connection; void createSocket
   assert.deepEqual(requests[0], requests[1], 'lost acknowledgement retries identical request bytes and identity')
   assert.deepEqual(await notification.promise, { method: 'aide.presence', params: { present: true } })
   await reverseReply.promise
+  const question = await asked.promise
+  assert.deepEqual(question, { params: { prompt: 'Which league?', scope }, id: questionId })
+  await questionTaken.promise
+  await policyRefused.promise
+  assert.deepEqual(
+    await link.call('clarification.response', { request_id: question.id, answer: 'The autumn league.', scope }),
+    { applied: true })
+  assert.deepEqual(await link.call('surface.event', { scope, data: { kind: 'panel.opened' } }), { data: { seen: 'panel.opened' } })
   await assert.rejects(link.call('chat.cancel', { request_id: id }), error => error instanceof RelayError && error.kind === 'paused')
   lifetime.abort()
   await running
-  console.log(customSocket ? 'Injected ws:' : 'Native WebSocket:', 'PASS installed SDK: bind, notifications, unsupported reverse request, lost-ack recovery, typed refusal, disconnect')
+  console.log(customSocket ? 'Injected ws:' : 'Native WebSocket:', 'PASS installed SDK: bind, notifications, unsupported reverse request, answered and refused reverse requests, surface event, lost-ack recovery, typed refusal, disconnect')
 } finally {
   clearTimeout(deadline)
   lifetime.abort()
