@@ -105,6 +105,17 @@ void message; void invalid; void connection; void createSocket; void answers
         send({ jsonrpc: '2.0', id: frame.id, result: { applied: true } })
         return
       }
+      if (frame.method === 'state.list') {
+        const task = {
+          scope_id: scope.coworld, goal_id: null, title: 'Review the result', description: '',
+          summary: '', status: 'pending', outcome: null, waiting_on: null,
+        }
+        send({ jsonrpc: '2.0', id: frame.id, result: {
+          resource: 'tasks', epoch: 'fixture', revision: 2, next_cursor: null,
+          items: [{ ...task, id: 'urgent', priority: 'high' }, { ...task, id: 'older' }],
+        } })
+        return
+      }
       if (frame.method === 'surface.event') {
         send({ jsonrpc: '2.0', id: frame.id, result: { data: { seen: frame.params.data.kind } } })
         return
@@ -157,6 +168,9 @@ void message; void invalid; void connection; void createSocket; void answers
     await link.call('clarification.response', { request_id: question.id, answer: 'The autumn league.', scope }),
     { applied: true })
   assert.deepEqual(await link.call('surface.event', { scope, data: { kind: 'panel.opened' } }), { data: { seen: 'panel.opened' } })
+  const tasks = await link.call('state.list', { resource: 'tasks', scope_id: scope.coworld })
+  assert.equal(tasks.resource, 'tasks')
+  assert.deepEqual(tasks.items.map(task => task.priority), ['high', undefined])
   await assert.rejects(link.call('chat.cancel', { request_id: id }), error => error instanceof RelayError && error.kind === 'paused')
   lifetime.abort()
   await running
