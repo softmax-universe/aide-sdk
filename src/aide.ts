@@ -150,6 +150,7 @@ const task = z.object({
   description: z.string(),
   summary: z.string(),
   status: z.enum(['proposed', 'pending', 'in_progress', 'completed', 'abandoned']),
+  priority: z.enum(['normal', 'high']).optional(),
   outcome: z.enum(['succeeded', 'failed', 'inconclusive', 'abandoned']).nullable(),
   waiting_on: z.object({ detail: z.string() }).nullable(),
   revision: z.number().int().optional(),
