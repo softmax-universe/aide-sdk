@@ -93,6 +93,8 @@ export const sessionScope = z.discriminatedUnion('scope', [
   z.object({ scope: z.literal('coworld'), coworld: z.string(), league: z.string() }),
 ])
 export type SessionScope = z.infer<typeof sessionScope>
+/** Who writes a session's messages to the agent: a person's chat, or the frontend itself. Absent means `user`. */
+const sessionSource = z.enum(['user', 'surface'])
 const pendingInput = z.discriminatedUnion('kind', [
   z.object({
     kind: z.literal('approval'),
@@ -129,6 +131,7 @@ const aideSession = z.object({
   revision: z.number().int().optional(),
   pending: z.array(pendingInput),
   requests: z.array(chatRequest),
+  source: sessionSource.optional(),
 })
 /** A session as `state.list` lists it: delegated child sessions name their parent. */
 const listedSession = aideSession.extend({
@@ -223,8 +226,13 @@ const messageRecord = z.object({
   /** Absent means `message`; the runtime writes `continuation` prompts and `failed_turn` notices. */
   kind: z.enum(['message', 'continuation', 'failed_turn']).optional(),
   reasoning: z.string().optional(),
+  /** The session's scope. Earlier runtimes omit it, here and on every notification. */
+  scope: sessionScope.optional(),
 })
 export type MessageRecord = z.infer<typeof messageRecord>
+
+/** A `surface.event` or `surface.act` object. The frontend and AIDE define its keys between them. */
+const surfaceData = z.record(z.string(), z.unknown())
 
 const results = {
   'session.open': z.object({ session: aideSession }),
@@ -247,6 +255,8 @@ const results = {
     listPage('goals', goal),
   ]),
   'input.respond': z.object({ applied: z.boolean() }),
+  'surface.event': z.object({ data: surfaceData }),
+  'clarification.response': z.object({ applied: z.literal(true) }),
 }
 type Method = keyof typeof results
 export type AideResult<M extends Method> = z.infer<(typeof results)[M]>
@@ -255,12 +265,22 @@ const notification = z.discriminatedUnion('method', [
   // `chat.chunk` only mirrors text deltas in OpenAI form; progress is read from `chat.event`, its push of every event.
   z.object({
     method: z.literal('chat.event'),
-    params: z.object({ session_id: z.string(), request_id: z.uuid(), event: chatEvent }),
+    params: z.object({
+      session_id: z.string(),
+      request_id: z.uuid(),
+      event: chatEvent,
+      scope: sessionScope.optional(),
+    }),
   }),
   z.object({ method: z.literal('chat.message'), params: messageRecord }),
   z.object({
     method: z.literal('chat.finished'),
-    params: z.object({ session_id: z.string(), request_id: z.uuid(), revision: z.number().int().optional() }),
+    params: z.object({
+      session_id: z.string(),
+      request_id: z.uuid(),
+      revision: z.number().int().optional(),
+      scope: sessionScope.optional(),
+    }),
   }),
   // Relay-owned: the workspace backend connected or went away, so pushes may have been missed.
   z.object({ method: z.literal('aide.presence'), params: z.object({ present: z.boolean() }) }),
@@ -273,6 +293,7 @@ const notification = z.discriminatedUnion('method', [
       change: z.enum(['upsert', 'delete', 'invalidate']),
       id: z.string().optional(),
       item: z.unknown().optional(),
+      scope: sessionScope.optional(),
     }),
   }),
 ])
@@ -316,7 +337,45 @@ const errorReply = z.object({
   }),
 })
 const successReply = z.object({ id: z.uuid(), result: z.unknown() })
-const reverseRequest = z.object({ id: z.uuid(), method: z.string() })
+const reverseRequest = z.object({ id: z.uuid(), method: z.string(), params: z.unknown() })
+
+const policy = z.object({
+  /** The frontend's key for the policy, unique across scopes. */
+  name: z.string(),
+  /** Where the policy plays. */
+  scope: sessionScope,
+  blob: z.object({ kind: z.literal('text'), text: z.string() }),
+})
+const policyVersion = z.object({ name: z.string(), version: z.number().int() })
+/** The requests AIDE makes of the frontend that a host can answer, with each one's params and result. */
+const reverseRequests = {
+  'surface.act': {
+    params: z.object({ scope: sessionScope, data: surfaceData }),
+    result: z.object({ data: surfaceData }),
+  },
+  /** A question that holds no work. `accepted` means only that it was taken; answer with `clarification.response`. */
+  'clarification.request': {
+    params: z.object({ prompt: z.string(), scope: sessionScope, session_id: z.string().optional() }),
+    result: z.object({ accepted: z.literal(true) }),
+  },
+  'policy.create': { params: policy, result: policyVersion },
+  'policy.update': { params: policy, result: policyVersion },
+}
+type ReverseMethod = keyof typeof reverseRequests
+export type AideRequestParams<M extends ReverseMethod> = z.infer<(typeof reverseRequests)[M]['params']>
+export type AideRequestResult<M extends ReverseMethod> = z.infer<(typeof reverseRequests)[M]['result']>
+/**
+ * The host's answers to AIDE's requests, by method. Each handler receives the params and the request id, and returns
+ * the result or throws a `RelayError` whose `kind` is the contract's refusal code (`forbidden`, `conflict`,
+ * `not_found`, `unsupported`). A method without a handler is answered `unsupported`. These requests belong to one
+ * connection: AIDE does not send them again after a reconnect.
+ */
+export type AideRequestHandlers = {
+  [M in ReverseMethod]?: (
+    params: AideRequestParams<M>,
+    id: string
+  ) => AideRequestResult<M> | Promise<AideRequestResult<M>>
+}
 
 /** One relay connection. Its requests fail with `transport_unavailable` (outcome unknown) when it closes. */
 class AideSocket {
@@ -332,6 +391,7 @@ class AideSocket {
   constructor(
     url: string,
     onNotification: (notification: AideNotification) => void,
+    onRequest: AideRequestHandlers,
     createWebSocket: AideWebSocketFactory
   ) {
     this.socket = createWebSocket(url, 'aide.1.0.0')
@@ -351,16 +411,7 @@ class AideSocket {
         .loose()
         .parse(frame)
       if ('method' in parsed && 'id' in parsed) {
-        // Browser control (`browser.snapshot`, `browser.act`) is not offered by this client.
-        this.send({
-          jsonrpc: '2.0',
-          id: reverseRequest.parse(parsed).id,
-          error: {
-            code: -32000,
-            message: 'This client does not offer browser control.',
-            data: { code: 'unsupported' },
-          },
-        })
+        void this.answer(reverseRequest.parse(parsed), onRequest)
       } else if ('method' in parsed) {
         // A method this client does not know is a hint it does not read.
         if (notificationMethods.has(z.object({ method: z.string() }).parse(parsed).method))
@@ -394,6 +445,29 @@ class AideSocket {
     if (new TextEncoder().encode(bytes).length > this.maxMessageBytes)
       throw new RelayError('too_large', 'Message too large. Shorten it and send again.')
     this.socket.send(bytes)
+  }
+
+  /**
+   * Answers a request from AIDE with the host's handler for it. Browser control (`browser.snapshot`, `browser.act`),
+   * a method without a handler, and params newer than this client are answered `unsupported`.
+   */
+  private async answer({ id, method, params }: z.infer<typeof reverseRequest>, handlers: AideRequestHandlers) {
+    const refuse = (code: number, message: string, kind?: string) =>
+      this.send({ jsonrpc: '2.0', id, error: { code, message, ...(kind && { data: { code: kind } }) } })
+    const request = Object.hasOwn(reverseRequests, method) ? reverseRequests[method as ReverseMethod] : undefined
+    const handler =
+      request && (handlers[method as ReverseMethod] as ((params: unknown, id: string) => unknown) | undefined)
+    const read = request?.params.safeParse(params)
+    if (!request || !handler || !read?.success)
+      return refuse(-32000, 'This client does not handle this request.', 'unsupported')
+    try {
+      this.send({ jsonrpc: '2.0', id, result: request.result.parse(await handler(read.data, id)) })
+    } catch (error) {
+      if (error instanceof RelayError) return refuse(-32000, error.message, error.kind)
+      // A handler fault is the host's to see: AIDE hears only that the request failed.
+      refuse(-32603, 'The client failed to handle this request.')
+      throw error
+    }
   }
 
   /** One delivery of a request. A second call with an id still on the wire shares its reply. */
@@ -468,6 +542,8 @@ export class AideLink {
       onGone: () => void
       /** The refusal request `id` waits out before its next delivery; undefined once it is answered or refused. */
       onRetry: (id: string, refusal: RelayError | undefined) => void
+      /** Answers to AIDE's own requests of this frontend; any left out are refused as `unsupported`. */
+      onRequest?: AideRequestHandlers
     },
     private readonly createWebSocket: AideWebSocketFactory = (url, protocol) => new WebSocket(url, protocol)
   ) {
@@ -482,7 +558,12 @@ export class AideLink {
       for (let delay = 1000; !this.signal.aborted; delay = Math.min(delay * 2, 30_000)) {
         const url = await this.prepareUrl()
         this.signal.throwIfAborted()
-        const socket = new AideSocket(url, this.handlers.onNotification, this.createWebSocket)
+        const socket = new AideSocket(
+          url,
+          this.handlers.onNotification,
+          this.handlers.onRequest ?? {},
+          this.createWebSocket
+        )
         const close = () => socket.close()
         this.signal.addEventListener('abort', close, { once: true })
         const bound = await socket.bound.then(
