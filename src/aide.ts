@@ -349,7 +349,17 @@ const policy = z.object({
 })
 const policyVersion = z.object({ name: z.string(), version: z.number().int() })
 /** The requests AIDE makes of the frontend that a host can answer, with each one's params and result. */
+const catalogVersion = z.string().min(1).max(128)
 const reverseRequests = {
+  'surface.listComponents': {
+    params: z.object({ scope: sessionScope, session_id: z.string().min(1), known_version: catalogVersion.optional() }),
+    result: z.union([
+      z.strictObject({ version: catalogVersion, unchanged: z.literal(true) }),
+      z.strictObject({ version: catalogVersion, guidance: z.string().max(65536), components: z.array(z.strictObject({
+        name: z.string().min(1).max(128), definition: z.string().min(1).max(32768),
+      })).max(256) }),
+    ]),
+  },
   'surface.act': {
     params: z.object({ scope: sessionScope, data: surfaceData }),
     result: z.object({ data: surfaceData }),

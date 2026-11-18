@@ -61,6 +61,8 @@ void message; void invalid; void connection; void createSocket; void answers
   const reverseId = crypto.randomUUID()
   const scope = { scope: 'coworld', coworld: 'example-coworld', league: 'example-league' }
   const questionId = crypto.randomUUID()
+  const catalogId = crypto.randomUUID()
+  const catalogRead = Promise.withResolvers()
   const policyId = crypto.randomUUID()
   const asked = Promise.withResolvers()
   const questionTaken = Promise.withResolvers()
@@ -74,11 +76,17 @@ void message; void invalid; void connection; void createSocket; void answers
     send({ jsonrpc: '2.0', id: reverseId, method: 'browser.snapshot', params: {} })
     // The first connection is closed under the client, so requests of the frontend go to the one that stays.
     if (bindings === 2) {
+      send({ jsonrpc: '2.0', id: catalogId, method: 'surface.listComponents', params: { session_id: 'example-session', scope, known_version: 'v1' } })
       send({ jsonrpc: '2.0', id: questionId, method: 'clarification.request', params: { prompt: 'Which league?', scope } })
       send({ jsonrpc: '2.0', id: policyId, method: 'policy.create', params: { name: 'collector', scope, blob: { kind: 'text', text: 'pass' } } })
     }
     socket.on('message', bytes => {
       const frame = JSON.parse(bytes.toString())
+      if (frame.id === catalogId) {
+        assert.deepEqual(frame.result, { version: 'v1', unchanged: true })
+        catalogRead.resolve()
+        return
+      }
       if (frame.id === questionId) {
         assert.deepEqual(frame.result, { accepted: true })
         questionTaken.resolve()
@@ -138,6 +146,7 @@ void message; void invalid; void connection; void createSocket; void answers
     onNotification: event => notification.resolve(event),
     onBound: () => {}, onLost: () => {}, onGone: () => assert.fail('Workspace was not retired'), onRetry: () => {},
     onRequest: {
+      'surface.listComponents': params => ({ version: params.known_version, unchanged: true }),
       'clarification.request': (params, id) => {
         asked.resolve({ params, id })
         return { accepted: true }
@@ -159,6 +168,7 @@ void message; void invalid; void connection; void createSocket; void answers
   assert.equal(requests.length, 2)
   assert.deepEqual(requests[0], requests[1], 'lost acknowledgement retries identical request bytes and identity')
   assert.deepEqual(await notification.promise, { method: 'aide.presence', params: { present: true } })
+  await catalogRead.promise
   await reverseReply.promise
   const question = await asked.promise
   assert.deepEqual(question, { params: { prompt: 'Which league?', scope }, id: questionId })
