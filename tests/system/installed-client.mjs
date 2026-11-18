@@ -145,8 +145,10 @@ void message; void invalid; void connection; void createSocket; void answers
   const link = new AideLink(async () => `ws://127.0.0.1:${server.address().port}`, lifetime.signal, {
     onNotification: event => notification.resolve(event),
     onBound: () => {}, onLost: () => {}, onGone: () => assert.fail('Workspace was not retired'), onRetry: () => {},
+    additionalRequests: {
+      'surface.listComponents': async params => ({ version: params.known_version, unchanged: true }),
+    },
     onRequest: {
-      'surface.listComponents': params => ({ version: params.known_version, unchanged: true }),
       'clarification.request': (params, id) => {
         asked.resolve({ params, id })
         return { accepted: true }

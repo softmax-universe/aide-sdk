@@ -349,17 +349,7 @@ const policy = z.object({
 })
 const policyVersion = z.object({ name: z.string(), version: z.number().int() })
 /** The requests AIDE makes of the frontend that a host can answer, with each one's params and result. */
-const catalogVersion = z.string().min(1).max(128)
 const reverseRequests = {
-  'surface.listComponents': {
-    params: z.object({ scope: sessionScope, session_id: z.string().min(1), known_version: catalogVersion.optional() }),
-    result: z.union([
-      z.strictObject({ version: catalogVersion, unchanged: z.literal(true) }),
-      z.strictObject({ version: catalogVersion, guidance: z.string().max(65536), components: z.array(z.strictObject({
-        name: z.string().min(1).max(128), definition: z.string().min(1).max(32768),
-      })).max(256) }),
-    ]),
-  },
   'surface.act': {
     params: z.object({ scope: sessionScope, data: surfaceData }),
     result: z.object({ data: surfaceData }),
@@ -388,6 +378,21 @@ export type AideRequestHandlers = {
   ) => AideRequestResult<M> | Promise<AideRequestResult<M>>
 }
 
+type AdditionalRequests = Readonly<Record<string, (params: unknown, id: string) => Promise<unknown>>>
+
+/** Register a relay-defined method independently of the SDK's built-in method set. */
+export function defineAideRequest<P, R>(
+  params: z.ZodType<P>,
+  result: z.ZodType<R>,
+  handle: (params: P, id: string) => R | Promise<R>
+): AdditionalRequests[string] {
+  return async (input, id) => {
+    const read = params.safeParse(input)
+    if (!read.success) throw new RelayError('invalid', 'Invalid request parameters')
+    return result.parse(await handle(read.data, id))
+  }
+}
+
 /** One relay connection. Its requests fail with `transport_unavailable` (outcome unknown) when it closes. */
 class AideSocket {
   private readonly socket: AideWebSocket
@@ -403,6 +408,7 @@ class AideSocket {
     url: string,
     onNotification: (notification: AideNotification) => void,
     onRequest: AideRequestHandlers,
+    additionalRequests: AdditionalRequests,
     createWebSocket: AideWebSocketFactory
   ) {
     this.socket = createWebSocket(url, 'aide.1.0.0')
@@ -422,7 +428,7 @@ class AideSocket {
         .loose()
         .parse(frame)
       if ('method' in parsed && 'id' in parsed) {
-        void this.answer(reverseRequest.parse(parsed), onRequest)
+        void this.answer(reverseRequest.parse(parsed), onRequest, additionalRequests)
       } else if ('method' in parsed) {
         // A method this client does not know is a hint it does not read.
         if (notificationMethods.has(z.object({ method: z.string() }).parse(parsed).method))
@@ -462,17 +468,20 @@ class AideSocket {
    * Answers a request from AIDE with the host's handler for it. Browser control (`browser.snapshot`, `browser.act`),
    * a method without a handler, and params newer than this client are answered `unsupported`.
    */
-  private async answer({ id, method, params }: z.infer<typeof reverseRequest>, handlers: AideRequestHandlers) {
+  private async answer({ id, method, params }: z.infer<typeof reverseRequest>, handlers: AideRequestHandlers, additional: AdditionalRequests) {
     const refuse = (code: number, message: string, kind?: string) =>
       this.send({ jsonrpc: '2.0', id, error: { code, message, ...(kind && { data: { code: kind } }) } })
     const request = Object.hasOwn(reverseRequests, method) ? reverseRequests[method as ReverseMethod] : undefined
     const handler =
       request && (handlers[method as ReverseMethod] as ((params: unknown, id: string) => unknown) | undefined)
     const read = request?.params.safeParse(params)
-    if (!request || !handler || !read?.success)
-      return refuse(-32000, 'This client does not handle this request.', 'unsupported')
+    const extension = !request && Object.hasOwn(additional, method) ? additional[method] : undefined
     try {
-      this.send({ jsonrpc: '2.0', id, result: request.result.parse(await handler(read.data, id)) })
+      let result: unknown
+      if (extension) result = await extension(params, id)
+      else if (request && handler && read?.success) result = request.result.parse(await handler(read.data, id))
+      else return refuse(-32000, 'This client does not handle this request.', 'unsupported')
+      this.send({ jsonrpc: '2.0', id, result })
     } catch (error) {
       if (error instanceof RelayError) return refuse(-32000, error.message, error.kind)
       // A handler fault is the host's to see: AIDE hears only that the request failed.
@@ -555,6 +564,7 @@ export class AideLink {
       onRetry: (id: string, refusal: RelayError | undefined) => void
       /** Answers to AIDE's own requests of this frontend; any left out are refused as `unsupported`. */
       onRequest?: AideRequestHandlers
+      additionalRequests?: AdditionalRequests
     },
     private readonly createWebSocket: AideWebSocketFactory = (url, protocol) => new WebSocket(url, protocol)
   ) {
@@ -573,6 +583,7 @@ export class AideLink {
           url,
           this.handlers.onNotification,
           this.handlers.onRequest ?? {},
+          this.handlers.additionalRequests ?? {},
           this.createWebSocket
         )
         const close = () => socket.close()
