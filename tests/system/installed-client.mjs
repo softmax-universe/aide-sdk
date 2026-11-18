@@ -112,7 +112,7 @@ void message; void invalid; void connection; void createSocket; void answers
         }
         send({ jsonrpc: '2.0', id: frame.id, result: {
           resource: 'tasks', epoch: 'fixture', revision: 2, next_cursor: null,
-          items: [{ ...task, id: 'urgent', priority: 'high' }, { ...task, id: 'older' }],
+          items: [{ ...task, id: 'urgent', priority: 'high', depends_on: ['older'] }, { ...task, id: 'older' }],
         } })
         return
       }
@@ -171,6 +171,7 @@ void message; void invalid; void connection; void createSocket; void answers
   const tasks = await link.call('state.list', { resource: 'tasks', scope_id: scope.coworld })
   assert.equal(tasks.resource, 'tasks')
   assert.deepEqual(tasks.items.map(task => task.priority), ['high', undefined])
+  assert.deepEqual(tasks.items.map(task => task.depends_on), [['older'], undefined])
   await assert.rejects(link.call('chat.cancel', { request_id: id }), error => error instanceof RelayError && error.kind === 'paused')
   lifetime.abort()
   await running
