@@ -21,7 +21,8 @@
     "typecheck": "tsc --noEmit",
     "prepack": "npm run build",
     "test": "node tests/system/installed-client.mjs && node tests/system/installed-client.mjs --custom-websocket",
-    "check:schema": "node scripts/check-schema.mjs"
+    "check:schema": "node scripts/check-schema.mjs",
+    "generate:work-types": "node scripts/generate-work-types.mjs"
   },
   "dependencies": {
     "ajv": "8.20.0",
