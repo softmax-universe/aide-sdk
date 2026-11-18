@@ -5,7 +5,7 @@
  */
 import { z } from 'zod'
 import { isUserMessage, type UserMessage } from './agent-contract'
-import type { components as workContract } from './generated/aide-work'
+import type { AideWork } from './generated/aide-work'
 
 /** A failure the relay path reports to the views, by its typed kind. */
 export class RelayError extends Error {
@@ -142,8 +142,8 @@ const listedSession = aideSession.extend({
   scope: sessionScope,
 })
 export type ListedSession = z.infer<typeof listedSession>
-export type Task = workContract['schemas']['Task']
-export type AideGoal = workContract['schemas']['Goal']
+export type Task = AideWork['Task']
+export type AideGoal = AideWork['Goal']
 
 // Type the opaque records from AsyncAPI without imposing a second runtime schema.
 const relayedTask = z.custom<Task>()

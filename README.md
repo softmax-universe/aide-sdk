@@ -147,7 +147,7 @@ not an AIDE workspace; this test does not establish hosted authentication or mod
 
 The relay validates work records against the canonical AIDE AsyncAPI before forwarding them. The SDK keeps all record fields in snapshots and upserts, including fields added after the SDK was built. Helpers such as `changedWork` interpret a relay notification and assume its record has passed that validation. Validate data from other sources, such as browser storage, at the host's input boundary.
 
-Run `npm run generate:work-types` to refresh the checked-in TypeScript declarations from the public AsyncAPI. When developing alongside an unpublished contract update, pass the canonical file from its branch with `npm run generate:work-types -- /path/to/asyncapi.json`. Package builds use the generated declarations and need no schema download.
+Run `npm run generate:work-types` to compile the public AsyncAPI Task and Goal schemas with `json-schema-to-typescript`. When developing alongside an unpublished contract update, pass the canonical file from its branch with `npm run generate:work-types -- /path/to/asyncapi.json`. Package builds use the generated declarations and need no schema download.
 
 ## Origin and publication
 
