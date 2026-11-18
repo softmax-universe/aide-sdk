@@ -89,6 +89,12 @@ whose messages the frontend writes itself. The session returns it as `source`.
 
 ## Requests from AIDE
 
+A host can implement an additive backend-to-frontend method from the deployed relay contract using
+`additionalRequests`. Register the exact method name with `defineAideRequest(paramsSchema, resultSchema, handler)`.
+The SDK checks the parameters before invoking the handler and checks its result before replying. The relay
+independently enforces the published method, sender and schemas. A method with no registered handler returns
+`unsupported`. Existing built-in handlers take precedence.
+
 AIDE also makes requests of the frontend. Pass a handler for each one the host supports in `onRequest`:
 
 ```ts
