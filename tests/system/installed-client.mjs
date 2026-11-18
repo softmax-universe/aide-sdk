@@ -1,6 +1,7 @@
 // Protect installation outside the source tree and stable request identity after a lost reply.
 // The peer is a real WebSocket server with scripted AIDE responses, not a hosted workspace.
 import assert from 'node:assert/strict'
+import { z } from 'zod'
 import { execFileSync } from 'node:child_process'
 import { mkdtempSync, writeFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -51,7 +52,7 @@ void message; void invalid; void connection; void createSocket; void answers
     '--noEmit', '--strict', '--lib', 'ES2023', '--types', 'node', '--target', 'ES2022',
     '--module', 'ESNext', '--moduleResolution', 'bundler', 'consumer.ts',
   ], { cwd: scratch, stdio: 'pipe' })
-  const { AideLink, RelayError } = await import(pathToFileURL(join(scratch, 'node_modules/@softmax-universe/aide/dist/index.js')))
+  const { AideLink, RelayError, defineAideRequest } = await import(pathToFileURL(join(scratch, 'node_modules/@softmax-universe/aide/dist/index.js')))
   const requests = []
   let bindings = 0
   let effects = 0
@@ -146,7 +147,10 @@ void message; void invalid; void connection; void createSocket; void answers
     onNotification: event => notification.resolve(event),
     onBound: () => {}, onLost: () => {}, onGone: () => assert.fail('Workspace was not retired'), onRetry: () => {},
     additionalRequests: {
-      'surface.listComponents': async params => ({ version: params.known_version, unchanged: true }),
+      'surface.listComponents': defineAideRequest(
+        z.object({ known_version: z.string() }), z.object({ version: z.string(), unchanged: z.literal(true) }),
+        params => ({ version: params.known_version, unchanged: true }),
+      ),
     },
     onRequest: {
       'clarification.request': (params, id) => {
