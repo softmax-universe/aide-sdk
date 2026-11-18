@@ -1,6 +1,6 @@
 {
   "name": "@softmax-universe/aide",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "type": "module",
   "description": "TypeScript client for the Softmax-hosted AIDE workspace relay",
   "license": "UNLICENSED",
@@ -21,7 +21,8 @@
     "typecheck": "tsc --noEmit",
     "prepack": "npm run build",
     "test": "node tests/system/installed-client.mjs && node tests/system/installed-client.mjs --custom-websocket",
-    "check:schema": "node scripts/check-schema.mjs"
+    "check:schema": "node scripts/check-schema.mjs",
+    "generate:work-types": "node scripts/generate-work-types.mjs"
   },
   "dependencies": {
     "ajv": "8.20.0",
@@ -31,10 +32,11 @@
   "devDependencies": {
     "@types/node": "26.6.5",
     "esbuild": "0.28.2",
-    "typescript": "5.9.3",
-    "ws": "8.19.0",
+    "json-schema-to-typescript": "16.0.0",
     "openapi-typescript": "7.13.0",
-    "oxfmt": "0.74.0"
+    "oxfmt": "0.74.0",
+    "typescript": "5.9.3",
+    "ws": "8.19.0"
   },
   "engines": {
     "node": ">=24"

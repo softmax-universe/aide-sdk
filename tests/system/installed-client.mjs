@@ -34,10 +34,14 @@ try {
     cwd: scratch, stdio: 'pipe',
   })
   writeFileSync(join(scratch, 'consumer.ts'), `
-import { AideLink, type AideRequestHandlers, type AideWebSocketFactory, type UserMessage } from '@softmax-universe/aide'
+import { AideLink, type AideRequestHandlers, type AideWebSocketFactory, type Task, type UserMessage } from '@softmax-universe/aide'
 const message: UserMessage = { role: 'user', content: 'Hello' }
 // @ts-expect-error A user message cannot impersonate a system instruction.
 const invalid: UserMessage = { role: 'system', content: 'No' }
+declare const task: Task
+type TaskDependency = NonNullable<typeof task.depends_on>[number]
+const prerequisite: TaskDependency = 'example-coworld:T-2'
+void prerequisite
 const connection: typeof AideLink = AideLink
 const createSocket: AideWebSocketFactory = (url, protocol) => new WebSocket(url, protocol)
 const answers: AideRequestHandlers = {
@@ -51,7 +55,7 @@ void message; void invalid; void connection; void createSocket; void answers
     '--noEmit', '--strict', '--lib', 'ES2023', '--types', 'node', '--target', 'ES2022',
     '--module', 'ESNext', '--moduleResolution', 'bundler', 'consumer.ts',
   ], { cwd: scratch, stdio: 'pipe' })
-  const { AideLink, RelayError } = await import(pathToFileURL(join(scratch, 'node_modules/@softmax-universe/aide/dist/index.js')))
+  const { AideLink, RelayError, changedWork } = await import(pathToFileURL(join(scratch, 'node_modules/@softmax-universe/aide/dist/index.js')))
   const requests = []
   let bindings = 0
   let effects = 0
@@ -60,6 +64,18 @@ void message; void invalid; void connection; void createSocket; void answers
   const notification = Promise.withResolvers()
   const reverseId = crypto.randomUUID()
   const scope = { scope: 'coworld', coworld: 'example-coworld', league: 'example-league' }
+  const addedFields = { future_data: { notes: ['unchanged'] } }
+  const task = {
+    id: 'urgent', scope_id: scope.coworld, goal_id: null, session_ids: ['session'],
+    title: 'Review the result', description: '', summary: '', status: 'pending', outcome: null,
+    waiting_on: { detail: 'Waiting for evidence', ...addedFields },
+    priority: 'high', depends_on: ['older'], ...addedFields,
+  }
+  const goal = {
+    id: 'goal', scope_id: scope.coworld, title: 'Try a new plan', description: '', end_state: '',
+    status: 'active', summary: '', ...addedFields,
+  }
+  const workUpdates = { tasks: Promise.withResolvers(), goals: Promise.withResolvers() }
   const questionId = crypto.randomUUID()
   const policyId = crypto.randomUUID()
   const asked = Promise.withResolvers()
@@ -106,13 +122,14 @@ void message; void invalid; void connection; void createSocket; void answers
         return
       }
       if (frame.method === 'state.list') {
-        const task = {
-          scope_id: scope.coworld, goal_id: null, title: 'Review the result', description: '',
-          summary: '', status: 'pending', outcome: null, waiting_on: null,
-        }
+        const { resource } = frame.params
+        assert(['tasks', 'goals'].includes(resource))
+        const item = resource === 'tasks' ? task : goal
         send({ jsonrpc: '2.0', id: frame.id, result: {
-          resource: 'tasks', epoch: 'fixture', revision: 2, next_cursor: null,
-          items: [{ ...task, id: 'urgent', priority: 'high' }, { ...task, id: 'older' }],
+          resource, epoch: 'fixture', revision: 2, next_cursor: null, items: [item],
+        } })
+        send({ jsonrpc: '2.0', method: 'state.changed', params: {
+          resource, epoch: 'fixture', previous_revision: 2, revision: 3, change: 'upsert', item,
         } })
         return
       }
@@ -135,7 +152,13 @@ void message; void invalid; void connection; void createSocket; void answers
   })
   if (!server.address()) await once(server, 'listening')
   const link = new AideLink(async () => `ws://127.0.0.1:${server.address().port}`, lifetime.signal, {
-    onNotification: event => notification.resolve(event),
+    onNotification: event => {
+      if (event.method === 'state.changed') {
+        workUpdates[event.params.resource].resolve(changedWork(event.params))
+      } else {
+        notification.resolve(event)
+      }
+    },
     onBound: () => {}, onLost: () => {}, onGone: () => assert.fail('Workspace was not retired'), onRetry: () => {},
     onRequest: {
       'clarification.request': (params, id) => {
@@ -168,9 +191,15 @@ void message; void invalid; void connection; void createSocket; void answers
     await link.call('clarification.response', { request_id: question.id, answer: 'The autumn league.', scope }),
     { applied: true })
   assert.deepEqual(await link.call('surface.event', { scope, data: { kind: 'panel.opened' } }), { data: { seen: 'panel.opened' } })
-  const tasks = await link.call('state.list', { resource: 'tasks', scope_id: scope.coworld })
-  assert.equal(tasks.resource, 'tasks')
-  assert.deepEqual(tasks.items.map(task => task.priority), ['high', undefined])
+  // Model a newer relay which has validated fields unknown to this SDK.
+  for (const [resource, item] of [['tasks', task], ['goals', goal]]) {
+    const page = await link.call('state.list', { resource, scope_id: scope.coworld })
+    assert.equal(page.resource, resource)
+    assert.deepEqual(page.items, [item], `Preserve the entire ${resource} snapshot record`)
+    assert.deepEqual(await workUpdates[resource].promise, {
+      resource, epoch: 'fixture', previous_revision: 2, revision: 3, change: 'upsert', item,
+    }, `Preserve the entire ${resource} upsert`)
+  }
   await assert.rejects(link.call('chat.cancel', { request_id: id }), error => error instanceof RelayError && error.kind === 'paused')
   lifetime.abort()
   await running

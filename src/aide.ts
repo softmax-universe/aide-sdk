@@ -1,10 +1,11 @@
 /**
  * The client end of the AIDE 1.0.0 relay (https://softmax.com/docs/aide): JSON-RPC 2.0 over one WebSocket per chat,
  * replies correlated by request id, and the few result and notification shapes the chat reads. The relay validates
- * every frame against the published contract; the parses here only narrow what the views use.
+ * every frame against the published contract. Task and goal payloads pass through unchanged.
  */
 import { z } from 'zod'
 import { isUserMessage, type UserMessage } from './agent-contract'
+import type { AideWork } from './generated/aide-work'
 
 /** A failure the relay path reports to the views, by its typed kind. */
 export class RelayError extends Error {
@@ -141,32 +142,12 @@ const listedSession = aideSession.extend({
   scope: sessionScope,
 })
 export type ListedSession = z.infer<typeof listedSession>
-/** A Coworld's delegated work item (resource `tasks`). */
-const task = z.object({
-  id: z.string(),
-  scope_id: z.string(),
-  goal_id: z.string().nullable(),
-  title: z.string(),
-  description: z.string(),
-  summary: z.string(),
-  status: z.enum(['proposed', 'pending', 'in_progress', 'completed', 'abandoned']),
-  priority: z.enum(['normal', 'high']).optional(),
-  outcome: z.enum(['succeeded', 'failed', 'inconclusive', 'abandoned']).nullable(),
-  waiting_on: z.object({ detail: z.string() }).nullable(),
-  revision: z.number().int().optional(),
-})
-export type Task = z.infer<typeof task>
-const goal = z.object({
-  id: z.string(),
-  scope_id: z.string(),
-  title: z.string(),
-  description: z.string(),
-  end_state: z.string(),
-  status: z.enum(['active', 'parked', 'completed', 'abandoned']),
-  summary: z.string(),
-  revision: z.number().int().optional(),
-})
-export type AideGoal = z.infer<typeof goal>
+export type Task = AideWork['Task']
+export type AideGoal = AideWork['Goal']
+
+// Type the opaque records from AsyncAPI without imposing a second runtime schema.
+const relayedTask = z.custom<Task>()
+const relayedGoal = z.custom<AideGoal>()
 
 const collection = { epoch: z.string(), revision: z.number().int() }
 const listPage = <R extends string, T extends z.ZodType>(resource: R, item: T) =>
@@ -252,8 +233,8 @@ const results = {
   ]),
   'state.list': z.discriminatedUnion('resource', [
     listPage('sessions', listedSession),
-    listPage('tasks', task),
-    listPage('goals', goal),
+    listPage('tasks', relayedTask),
+    listPage('goals', relayedGoal),
   ]),
   'input.respond': z.object({ applied: z.boolean() }),
   'surface.event': z.object({ data: surfaceData }),
@@ -306,7 +287,7 @@ const notificationMethods: ReadonlySet<string> = new Set(
 export const changedSession = (params: Extract<AideNotification, { method: 'state.changed' }>['params']) =>
   params.resource === 'sessions' && params.change === 'upsert' ? aideSession.parse(params.item) : undefined
 
-/** Work changes carry a complete record on upsert and its opaque ID on delete. */
+/** Interpret a relay work notification. The relay has already validated any upsert record. */
 export function changedWork(params: Extract<AideNotification, { method: 'state.changed' }>['params']) {
   const { resource, change, epoch, revision, previous_revision } = params
   if (resource !== 'tasks' && resource !== 'goals') return
@@ -314,8 +295,8 @@ export function changedWork(params: Extract<AideNotification, { method: 'state.c
   if (change === 'invalidate') return { resource, change, ...at }
   if (change === 'delete') return { resource, change, ...at, id: z.string().parse(params.id) }
   return resource === 'tasks'
-    ? { resource, change, ...at, item: task.parse(params.item) }
-    : { resource, change, ...at, item: goal.parse(params.item) }
+    ? { resource, change, ...at, item: relayedTask.parse(params.item) }
+    : { resource, change, ...at, item: relayedGoal.parse(params.item) }
 }
 
 const binding = z.object({
