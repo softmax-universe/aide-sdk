@@ -58,6 +58,9 @@ void message; void invalid; void connection; void createSocket; void answers
   const { AideLink, RelayError, changedWork } = await import(pathToFileURL(join(scratch, 'node_modules/@softmax-universe/aide/dist/index.js')))
   const requests = []
   let bindings = 0
+  const wakeAttempts = []
+  let announcedAt
+  let answeredAt
   let effects = 0
   const receipts = new Map()
   const reverseReply = Promise.withResolvers()
@@ -134,6 +137,20 @@ void message; void invalid; void connection; void createSocket; void answers
         return
       }
       if (frame.method === 'surface.event') {
+        wakeAttempts.push(frame)
+        if (wakeAttempts.length === 1) {
+          send({ jsonrpc: '2.0', id: frame.id, error: {
+            code: -32000, message: 'Starting', data: { code: 'starting', retry_after_ms: 2000 },
+          } })
+          send({ jsonrpc: '2.0', method: 'aide.presence', params: { present: false } })
+          setTimeout(() => {
+            announcedAt = performance.now()
+            send({ jsonrpc: '2.0', method: 'aide.presence', params: { present: true } })
+          }, 250)
+          return
+        }
+        answeredAt = performance.now()
+        assert(announcedAt !== undefined, 'absence must not release a retry')
         send({ jsonrpc: '2.0', id: frame.id, result: { data: { seen: frame.params.data.kind } } })
         return
       }
@@ -191,6 +208,9 @@ void message; void invalid; void connection; void createSocket; void answers
     await link.call('clarification.response', { request_id: question.id, answer: 'The autumn league.', scope }),
     { applied: true })
   assert.deepEqual(await link.call('surface.event', { scope, data: { kind: 'panel.opened' } }), { data: { seen: 'panel.opened' } })
+  assert.deepEqual(wakeAttempts[0], wakeAttempts[1], 'presence retries the original request')
+  console.log('Backend announcement to next delivery:', Math.round(answeredAt - announcedAt), 'ms')
+  assert(answeredAt - announcedAt < 1000, 'a newly bound backend releases the starting wait')
   // Model a newer relay which has validated fields unknown to this SDK.
   for (const [resource, item] of [['tasks', task], ['goals', goal]]) {
     const page = await link.call('state.list', { resource, scope_id: scope.coworld })
