@@ -363,6 +363,7 @@ export type AideRequestHandlers = {
 class AideSocket {
   private readonly socket: AideWebSocket
   private readonly pending = new Map<string, { promise: Promise<unknown>; settle: (reply: unknown) => void }>()
+  nextBackend = new AbortController()
   private bindingSeen = resolvers<void>()
   readonly bound = this.bindingSeen.promise
   /** The binding's frame limit: the relay closes the socket with 1009 on a larger frame. */
@@ -396,8 +397,14 @@ class AideSocket {
         void this.answer(reverseRequest.parse(parsed), onRequest)
       } else if ('method' in parsed) {
         // A method this client does not know is a hint it does not read.
-        if (notificationMethods.has(z.object({ method: z.string() }).parse(parsed).method))
-          onNotification(notification.parse(parsed))
+        if (notificationMethods.has(z.object({ method: z.string() }).parse(parsed).method)) {
+          const notice = notification.parse(parsed)
+          if (notice.method === 'aide.presence' && notice.params.present) {
+            this.nextBackend.abort()
+            this.nextBackend = new AbortController()
+          }
+          onNotification(notice)
+        }
       } else {
         const reply = 'error' in parsed ? errorReply.parse(parsed) : successReply.parse(parsed)
         // A null id answers a frame the relay could not read; nothing this client sent is unreadable.
@@ -603,6 +610,7 @@ export class AideLink {
         signal.throwIfAborted()
         const socket = await this.ready.promise
         signal.throwIfAborted()
+        const nextBackend = socket.nextBackend.signal
         const reply = await socket.request(id, method, params).then(
           (result) => ({ result }),
           (error: RelayError) => ({ error })
@@ -623,11 +631,16 @@ export class AideLink {
           startedAt ??= Date.now()
           const left = startedAt + startingDeadlineMs - Date.now()
           if (++starting < startingAttempts && left > 0) {
-            // The relay's interval, never shorter than `startingRetryMs` and that interval when it gives none; the last
-            // wait ends at the deadline, where one more delivery is the final try.
+            // Keep the ordinary retry interval as a fallback when the relay has no new binding.
             const { retry_after_ms } = startingDetail.parse(error.detail)
             this.handlers.onRetry(id, error)
-            await sleep(Math.min(left, Math.max(startingRetryMs, retry_after_ms ?? startingRetryMs)), signal)
+            const delay = Math.min(left, Math.max(startingRetryMs, retry_after_ms ?? startingRetryMs))
+            // Presence can arrive while the request is in flight. Retry the same id on that binding.
+            const resume = AbortSignal.any([signal, nextBackend, AbortSignal.timeout(delay)])
+            if (!resume.aborted) {
+              await new Promise<void>(resolve => resume.addEventListener('abort', () => resolve(), { once: true }))
+            }
+            signal.throwIfAborted()
             continue
           }
         }
