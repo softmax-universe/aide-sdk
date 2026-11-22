@@ -664,7 +664,8 @@ const savedSend = z.object({
   params: z.object({
     session_id: z.string().optional(),
     messages: z.tuple([z.custom<UserMessage>(isUserMessage)]),
-    scope: sessionScope,
+    /** The scope the session opens with, for a send that opens one. Absent opens it about no Coworld. */
+    scope: sessionScope.optional(),
     context: z.record(z.string(), z.json()),
     instructions: z.string().max(64_000).optional(),
   }),

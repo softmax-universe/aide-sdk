@@ -51,7 +51,6 @@ const link = new AideLink(
 const running = link.run()
 const { session } = await link.call('session.open', {
   client: { id: 'example-site', kind: 'web' },
-  scope: { scope: 'workspace', coworld: null, league: null },
 })
 await link.call('chat.send', {
   session_id: session.id,
@@ -79,10 +78,11 @@ work.
 ## Scope
 
 A scope is `{ scope: 'workspace', coworld: null, league: null }` or `{ scope: 'coworld', coworld, league }`.
-`session.open` declares the new session's scope, and every session returns it as `scope`. AIDE alone sets it after
-that: a `workspace` session can be bound once to a Coworld through `session.page`. Requests that name a session,
-request or task do not send it. Other requests do; on `state.list` it is an optional filter. Notifications and message
-records carry it as an optional field, because earlier runtimes leave it out.
+`session.open` may declare the new session's scope; without one the session is about no Coworld. Every session
+returns its scope as `scope`, and AIDE alone changes it after that: it can bind a `workspace` session to a Coworld once,
+and pushes the session's new record. Requests that name a session, request or task do not send it. On `state.list` it
+is an optional filter. Notifications and message records carry it as an optional field, because earlier runtimes leave
+it out.
 
 `session.open` accepts an optional `source`: `'user'` for a person's chat (the default) or `'surface'` for a session
 whose messages the frontend writes itself. The session returns it as `source`.
