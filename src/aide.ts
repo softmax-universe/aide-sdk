@@ -133,13 +133,14 @@ const aideSession = z.object({
   pending: z.array(pendingInput),
   requests: z.array(chatRequest),
   source: sessionSource.optional(),
+  /** What the session is about. AIDE alone sets it: a `workspace` session can be bound once, by `session.page`. */
+  scope: sessionScope,
 })
 /** A session as `state.list` lists it: delegated child sessions name their parent. */
 const listedSession = aideSession.extend({
   parent_session_id: z.string().nullable(),
   title: z.string().optional(),
   started_at: z.string(),
-  scope: sessionScope,
 })
 export type ListedSession = z.infer<typeof listedSession>
 export type Task = AideWork['Task']
