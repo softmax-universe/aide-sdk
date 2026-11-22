@@ -56,7 +56,6 @@ const { session } = await link.call('session.open', {
 await link.call('chat.send', {
   session_id: session.id,
   messages: [{ role: 'user', content: 'Hello' }],
-  scope: { scope: 'workspace', coworld: null, league: null },
   context: {},
 })
 // Unmount: abort the lifetime and await running; handle connection failures in the host.
@@ -79,10 +78,11 @@ work.
 
 ## Scope
 
-Every request except the relay's own `aide.presence` names the workspace or Coworld it concerns:
-`{ scope: 'workspace', coworld: null, league: null }` or `{ scope: 'coworld', coworld, league }`.
-Send `scope` in the params of every `call`; on `state.list` it is an optional filter. Notifications and message records carry it as an optional field,
-because earlier runtimes leave it out.
+A scope is `{ scope: 'workspace', coworld: null, league: null }` or `{ scope: 'coworld', coworld, league }`.
+`session.open` declares the new session's scope, and every session returns it as `scope`. AIDE alone sets it after
+that: a `workspace` session can be bound once to a Coworld through `session.page`. Requests that name a session,
+request or task do not send it. Other requests do; on `state.list` it is an optional filter. Notifications and message
+records carry it as an optional field, because earlier runtimes leave it out.
 
 `session.open` accepts an optional `source`: `'user'` for a person's chat (the default) or `'surface'` for a session
 whose messages the frontend writes itself. The session returns it as `source`.

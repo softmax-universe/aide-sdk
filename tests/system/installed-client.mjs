@@ -191,7 +191,7 @@ void message; void invalid; void connection; void createSocket; void answers
   const id = crypto.randomUUID()
   const result = await link.call('chat.send', {
     session_id: 'example-session', messages: [{ role: 'user', content: 'Hello' }],
-    scope: { scope: 'workspace', coworld: null, league: null }, context: {},
+    context: {},
   }, id)
   assert.equal(result.request_id, id)
   assert.equal(effects, 1)
