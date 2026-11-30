@@ -17,6 +17,7 @@ const record = {
   can_reset: true,
 }
 let workspace = null
+let redirectWorkspace = false
 const platform = createServer(async (req, res) => {
   const chunks = []
   for await (const chunk of req) chunks.push(chunk)
@@ -31,7 +32,8 @@ const platform = createServer(async (req, res) => {
     res.writeHead(401).end(JSON.stringify({ detail: 'Sign in.' }))
     return
   }
-  if (req.url === '/v2/hermes') res.end(JSON.stringify(workspace))
+  if (req.url === '/v2/hermes' && redirectWorkspace) res.writeHead(307, { location: '/redirect-target' }).end()
+  else if (req.url === '/v2/hermes') res.end(JSON.stringify(workspace))
   else if (req.url === '/players')
     res.end(
       JSON.stringify([
@@ -66,6 +68,14 @@ try {
   assert.equal((await auth.handle(new Request(callback))).status, 400)
   assert.deepEqual(requests, [])
   const stateCookie = start.headers.getSetCookie()[0].split(';')[0]
+  const originalNow = Date.now
+  try {
+    Date.now = () => originalNow() + 11 * 60 * 1000
+    assert.equal((await auth.handle(new Request(callback, { headers: { cookie: stateCookie } }))).status, 400)
+  } finally {
+    Date.now = originalNow
+  }
+  assert.deepEqual(requests, [])
   const signedIn = await auth.handle(new Request(callback, { headers: { cookie: stateCookie } }))
   assert.equal(signedIn.headers.get('location'), website + '/play')
   const [session, clearState] = signedIn.headers.getSetCookie()
@@ -73,11 +83,13 @@ try {
   assert.match(session, /; Secure/)
   assert.match(clearState, /Max-Age=0/)
   assert.ok(!session.includes('test-user-token'))
-  const credential = auth.sessionCredential(new Request(website, { headers: { cookie: session.split(';')[0] } }))
-  const client = new AideWorkspaceClient({
-    baseUrl: api,
-    fetch: (url, init) => fetch(url, { ...init, headers: { ...init.headers, authorization: 'Bearer ' + credential } }),
-  })
+  const unauthenticated = auth.workspaceClient(new Request(website))
+  assert.deepEqual(unauthenticated, { kind: 'sign-in-required', signInUrl: website + '/softmax-cogent/sign-in' })
+  const signedInRequest = new Request(website, { headers: { cookie: session.split(';')[0] } })
+  const access = auth.workspaceClient(signedInRequest)
+  assert.equal(access.kind, 'signed-in')
+  const { client } = access
+  assert(client instanceof AideWorkspaceClient)
   assert.equal(await client.current(), null)
   assert.deepEqual(
     requests.map(([method, path]) => [method, path]),
@@ -96,6 +108,11 @@ try {
     client.relayUrl(record.provisioning_id, website),
     api.replace('http:', 'ws:') + '/v2/workspaces/' + record.provisioning_id + '/aide/1.0.0/frontend'
   )
+  redirectWorkspace = true
+  await assert.rejects(client.current())
+  assert(!requests.some(([, path]) => path === '/redirect-target'))
+  const malformed = await auth.handle(new Request(website + '/softmax-cogent/sign-in?return=%2F%2F%5B'))
+  assert.equal(malformed.status, 302)
   const signOut = await auth.handle(
     new Request(website + '/softmax-cogent/sign-out', { method: 'POST', headers: { origin: website } })
   )

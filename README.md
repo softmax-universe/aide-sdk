@@ -24,8 +24,11 @@ const response = await auth.handle(request)
 if (response) return response
 ```
 
-For a server-side workspace request, `auth.sessionCredential(request)` reads the user's credential from the session.
-Keep it in the server that authenticates the website's gateway requests. First-party apps such as Play reuse their
+Use `auth.workspaceClient(request)` in a website server route. On a signed-out request it returns
+`{ kind: 'sign-in-required', signInUrl }`; redirect the browser there on a sign-in action. A signed-in request returns
+`{ kind: 'signed-in', client }`. Call `client.current()` or `client.ensureRunning()` directly. This client sends the
+session credential only to the configured Softmax API and rejects HTTP redirects. A site that already authenticates its
+own relay proxy can still use the server-only `auth.sessionCredential(request)`. First-party apps such as Play reuse their
 Foundation session and supply its authenticated fetch and WebSocket preparation.
 
 ## Workspace access

@@ -21,7 +21,7 @@
     }
   },
   "scripts": {
-    "build": "npm run check:schema && tsc && esbuild src/index.ts --bundle --format=esm --platform=neutral --target=es2022 --packages=external --outfile=dist/index.js && node scripts/copy-schema.mjs && esbuild src/server.ts --bundle --format=esm --platform=node --target=node24 --packages=external --outfile=dist/server.js",
+    "build": "npm run check:schema && tsc && esbuild src/index.ts --bundle --format=esm --platform=neutral --target=es2022 --packages=external --outfile=dist/index.js && node scripts/copy-schema.mjs && esbuild src/server.ts --bundle --format=esm --platform=node --target=node24 --packages=external --external:./index.js --outfile=dist/server.js",
     "typecheck": "tsc --noEmit",
     "prepack": "npm run build",
     "test": "node tests/system/installed-client.mjs && node tests/system/installed-client.mjs --custom-websocket && node tests/system/website-workspace.mjs",

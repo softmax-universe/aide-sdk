@@ -1,5 +1,6 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes, timingSafeEqual } from 'node:crypto'
 import { z } from 'zod'
+import { AideWorkspaceClient } from './index.js'
 
 export interface AideWebsiteAuthOptions {
   /** Public origin of the website receiving the session cookie. */
@@ -41,7 +42,7 @@ const sameText = (a: string, b: string) => {
 function safeReturn(value: string | null) {
   if (!value || value.includes('\\') || [...value].some((character) => character.charCodeAt(0) <= 0x20)) return '/'
 
-  return value.startsWith('/') && new URL(value, 'https://site.invalid').origin === 'https://site.invalid' ? value : '/'
+  return value.startsWith('/') && !value.startsWith('//') ? value : '/'
 }
 
 /** The sign-in window's last page: tells the site's tabs the session is ready, counts down, and closes. */
@@ -68,7 +69,9 @@ export function createAideWebsiteAuth(options: AideWebsiteAuthOptions) {
   const origin = new URL(options.origin)
   const base = (options.base ?? '/softmax-cogent').replace(/\/$/, '')
   const softmax = options.softmaxOrigin ?? 'https://softmax.com'
-  const api = options.softmaxApi ?? `${softmax}/api/observatory`
+  const api = new URL(options.softmaxApi ?? `${softmax}/api/observatory`)
+  if (api.protocol !== 'https:' && !(api.protocol === 'http:' && isLocal(api)))
+    throw new Error('The Softmax API must use HTTPS or a local HTTP origin.')
   if (options.secret.length < 32) throw new Error('The secret must be at least 32 characters.')
 
   if (origin.protocol !== 'https:' && !isLocal(origin)) throw new Error('The origin must be https.')
@@ -124,6 +127,7 @@ export function createAideWebsiteAuth(options: AideWebsiteAuthOptions) {
       STATE_COOKIE,
       JSON.stringify({
         state,
+        expiresAt: Date.now() + STATE_SECONDS * 1000,
         returnTo: safeReturn(url.searchParams.get('return')),
         // In a window of its own, the page the user was on never leaves.
         popup: url.searchParams.get('popup') === '1',
@@ -137,18 +141,21 @@ export function createAideWebsiteAuth(options: AideWebsiteAuthOptions) {
 
   async function callback(request: Request, url: URL) {
     const opened = unseal(STATE_COOKIE, cookiesOf(request.headers.get('cookie')).get(STATE_COOKIE))
-    const started = opened ? (JSON.parse(opened) as { state: string; returnTo: string; popup: boolean }) : null
+    const started = opened
+      ? (JSON.parse(opened) as { state: string; expiresAt: number; returnTo: string; popup: boolean })
+      : null
     const state = url.searchParams.get('state')
     const code = url.searchParams.get('code')
 
     // This browser must be the one that started this sign-in, or someone could get a victim's approval for themselves.
-    if (!started || !state || !code || !sameText(started.state, state))
+    if (!started || !(started.expiresAt > Date.now()) || !state || !code || !sameText(started.state, state))
       return new Response('This sign-in did not start in this browser. Please try again.', { status: 400 })
 
-    const exchanged = await fetch(`${api}/credentials/auth-codes/exchange`, {
+    const exchanged = await fetch(`${api.href.replace(/\/$/, '')}/credentials/auth-codes/exchange`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ code }),
+      redirect: 'error',
     })
 
     if (!exchanged.ok) return new Response('Softmax refused the sign-in. Please try again.', { status: 502 })
@@ -171,6 +178,9 @@ export function createAideWebsiteAuth(options: AideWebsiteAuthOptions) {
     return new Response(signedInPage(`softmax-cogent:${base}`, nonce), { status: 200, headers })
   }
 
+  const sessionCredential = (request: Request) =>
+    unseal(SESSION_COOKIE, cookiesOf(request.headers.get('cookie')).get(SESSION_COOKIE))
+
   return {
     /** Returns null if the request is outside this sign-in flow. */
     async handle(request: Request): Promise<Response | null> {
@@ -185,8 +195,25 @@ export function createAideWebsiteAuth(options: AideWebsiteAuthOptions) {
       return null
     },
     /** Server-only. The credential must never be returned to the browser. */
-    sessionCredential(request: Request): string | null {
-      return unseal(SESSION_COOKIE, cookiesOf(request.headers.get('cookie')).get(SESSION_COOKIE))
+    sessionCredential,
+
+    /** Workspace access for this server request. Account credentials stay on the issuing API's origin. */
+    workspaceClient(
+      request: Request
+    ): { kind: 'signed-in'; client: AideWorkspaceClient } | { kind: 'sign-in-required'; signInUrl: string } {
+      const credential = sessionCredential(request)
+      if (!credential) return { kind: 'sign-in-required', signInUrl: origin.origin + base + '/sign-in' }
+
+      const client = new AideWorkspaceClient({
+        baseUrl: api.href,
+        fetch: async (input, init) => {
+          const outgoing = new Request(input, init)
+          if (new URL(outgoing.url).origin !== api.origin) throw new Error('Unexpected Softmax API origin.')
+          outgoing.headers.set('authorization', 'Bearer ' + credential)
+          return fetch(outgoing, { redirect: 'error' })
+        },
+      })
+      return { kind: 'signed-in', client }
     },
   }
 }
