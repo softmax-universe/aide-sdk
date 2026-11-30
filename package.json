@@ -1,6 +1,6 @@
 {
   "name": "@softmax-universe/aide",
-  "version": "0.3.4",
+  "version": "0.4.0",
   "type": "module",
   "description": "TypeScript client for the Softmax-hosted AIDE workspace relay",
   "license": "UNLICENSED",
@@ -14,13 +14,17 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
     },
-    "./message-schema": "./dist/generated/agent-contract.json"
+    "./message-schema": "./dist/generated/agent-contract.json",
+    "./server": {
+      "types": "./dist/server.d.ts",
+      "import": "./dist/server.js"
+    }
   },
   "scripts": {
-    "build": "npm run check:schema && tsc && esbuild src/index.ts --bundle --format=esm --platform=neutral --target=es2022 --packages=external --outfile=dist/index.js && node scripts/copy-schema.mjs",
+    "build": "npm run check:schema && tsc && esbuild src/index.ts --bundle --format=esm --platform=neutral --target=es2022 --packages=external --outfile=dist/index.js && node scripts/copy-schema.mjs && esbuild src/server.ts --bundle --format=esm --platform=node --target=node24 --packages=external --external:./index.js --outfile=dist/server.js",
     "typecheck": "tsc --noEmit",
     "prepack": "npm run build",
-    "test": "node tests/system/installed-client.mjs && node tests/system/installed-client.mjs --custom-websocket",
+    "test": "node tests/system/installed-client.mjs && node tests/system/installed-client.mjs --custom-websocket && node tests/system/website-workspace.mjs",
     "check:schema": "node scripts/check-schema.mjs",
     "generate:work-types": "node scripts/generate-work-types.mjs"
   },

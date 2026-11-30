@@ -3,11 +3,45 @@
 A standalone TypeScript client for the Softmax-hosted AIDE 1.0.0 relay. The Softmax frontend consumes this package through
 its public entry point. It has no React, IDE, Observatory, or monorepo dependency.
 
-This initial extraction owns the WebSocket connection, request correlation, bounded retries with stable request IDs,
-validated responses and notifications, answers to AIDE's own requests, user-message schemas, and the persistent chat
-outbox. It preserves the current
-frontend's protocol and storage format. The host owns sign-in, workspace selection, chat presentation, and permission
-checks on the server. This package does not grant access to a workspace.
+The SDK discovers and starts the account's workspace and connects to its AIDE relay. It handles chat delivery,
+reconnection, typed notifications and persistent pending messages. The application owns presentation and the platform
+authorizes requests.
+
+## Website sign-in
+
+An external website can mount the Node server entry's fetch handler at `/softmax-cogent`. Send the browser to
+`/softmax-cogent/sign-in?return=/` to sign in. The handler redirects through Softmax approval, verifies the
+browser's state cookie, exchanges the one-time code server-side, and redirects back with an encrypted HttpOnly
+session cookie. The popup flow accepts `popup=1` and signals the existing site's BroadcastChannel. Signing out uses
+a same-origin POST to `/softmax-cogent/sign-out`. Softmax must already allow the website's callback origin.
+
+```ts
+import { createAideWebsiteAuth } from '@softmax-universe/aide/server'
+
+const auth = createAideWebsiteAuth({ origin: websiteOrigin, secret: websiteSessionSecret })
+// In the website's server route:
+const response = await auth.handle(request)
+if (response) return response
+```
+
+Use `auth.workspaceClient(request)` in a website server route. On a signed-out request it returns
+`{ kind: 'sign-in-required', signInUrl }`; redirect the browser there on a sign-in action. A signed-in request returns
+`{ kind: 'signed-in', client }`. Call `client.current()` or `client.ensureRunning()` directly. This client sends the
+session credential only to the configured Softmax API and rejects HTTP redirects. A site that already authenticates its
+own relay proxy can still use the server-only `auth.sessionCredential(request)`. First-party apps such as Play reuse their
+Foundation session and supply its authenticated fetch and WebSocket preparation.
+
+## Workspace access
+
+```ts
+import { AideWorkspaceClient } from '@softmax-universe/aide'
+
+const workspaces = new AideWorkspaceClient({ baseUrl: '/api/observatory', fetch: authenticatedFetch })
+// A background read can use current(signal) without waking compute.
+const workspace = await workspaces.ensureRunning(signal)
+const link = workspaces.link(workspace.provisioning_id, location.origin, authorizeSocketUrl, signal, handlers)
+const running = link.run()
+```
 
 ## Runtimes
 
@@ -26,7 +60,7 @@ const link = new AideLink(prepareUrl, lifetime.signal, handlers, (url, protocol)
 ```
 
 The factory runs on every reconnect and must return a connecting text WebSocket implementing `AideWebSocket`.
-Authentication remains host-owned; changing the socket implementation does not grant workspace access.
+Each connection uses the authenticated gateway or the server-side credential.
 The outbox accepts a host-provided `PendingStorage` implementation. Browser `localStorage` already satisfies it;
 non-browser hosts can supply their own synchronous key/value storage with the same durability requirements.
 
