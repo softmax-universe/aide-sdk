@@ -1,10 +1,11 @@
 //! The client against the scripted relay the TypeScript SDK's system test uses
-//! (`tests/system/relay-peer.mjs`). The peer validates every frame it is sent
-//! against the published contract (`contract/aide-1.0.0.asyncapi.json`) and
+//! (`tests/system/relay-peer.mjs`). The peer fetches the contract softmax.com
+//! publishes when it starts, validates every frame it is sent against it and
 //! exits on one outside it, so a request or an answer this client builds
 //! wrongly fails here, as does one the contract has since changed.
 //!
-//! Needs Node 24 and `npm ci` at the repository root.
+//! Needs Node 24, `npm ci` at the repository root, and the network (or
+//! `AIDE_CONTRACT` naming a contract file).
 
 use std::io::{BufRead, BufReader};
 use std::path::Path;

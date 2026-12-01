@@ -4,17 +4,19 @@ on:
     branches: [main]
     paths:
       - 'rust/**'
-      - 'contract/**'
       - 'tests/system/relay-peer.mjs'
       - 'package-lock.json'
       - '.github/workflows/rust.yml'
   pull_request:
     paths:
       - 'rust/**'
-      - 'contract/**'
       - 'tests/system/relay-peer.mjs'
       - 'package-lock.json'
       - '.github/workflows/rust.yml'
+  # The relay tests validate against the contract softmax.com publishes, which changes in place.
+  schedule:
+    - cron: '23 7 * * *'
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:

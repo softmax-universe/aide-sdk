@@ -1,9 +1,12 @@
 /**
  * A scripted AIDE relay that both SDKs' system tests connect to: a real WebSocket server, not a hosted workspace.
  *
- * Every frame a client sends is validated against the published contract (contract/aide-1.0.0.asyncapi.json), and so
- * is every frame this peer sends, so neither a client nor this script can leave the contract unnoticed. A frame
- * outside the contract, or outside the script, throws: the process exits with the reason.
+ * Every frame a client sends is validated against the contract softmax.com publishes, and so is every frame this
+ * peer sends, so neither a client nor this script can leave the contract unnoticed. A frame outside the contract,
+ * or outside the script, throws: the process exits with the reason.
+ *
+ * This repository keeps no copy of the contract, so there is nothing to drift: the peer fetches it when it starts.
+ * AIDE_CONTRACT names a file to read instead, for work alongside a contract that is not published yet.
  *
  * The script, in the order a client meets it:
  *  - the first handshake is refused; every later one is bound;
@@ -29,7 +32,16 @@ import Ajv from 'ajv/dist/2020.js'
 import addFormats from 'ajv-formats'
 import { WebSocketServer } from 'ws'
 
-const contract = JSON.parse(readFileSync(new URL('../../contract/aide-1.0.0.asyncapi.json', import.meta.url), 'utf8'))
+const published = 'https://softmax.com/docs/static/aide/1.0.0/asyncapi.json'
+const contract = JSON.parse(
+  process.env.AIDE_CONTRACT
+    ? readFileSync(process.env.AIDE_CONTRACT, 'utf8')
+    : await fetch(published, { signal: AbortSignal.timeout(30_000) }).then(response => {
+        assert(response.ok, `The published AIDE contract returned HTTP ${response.status}`)
+        return response.text()
+      })
+)
+assert.equal(contract.info.version, '1.0.0')
 const ajv = addFormats(new Ajv({ strict: false, allErrors: true }))
 ajv.addSchema({ components: { schemas: contract.components.schemas } }, 'aide')
 

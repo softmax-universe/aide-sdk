@@ -27,7 +27,6 @@
     "prepack": "npm run build",
     "test": "node tests/system/installed-client.mjs && node tests/system/installed-client.mjs --custom-websocket && node tests/system/website-workspace.mjs",
     "check:schema": "node scripts/check-schema.mjs",
-    "check:contract": "node scripts/check-contract.mjs",
     "generate:work-types": "node scripts/generate-work-types.mjs"
   },
   "dependencies": {

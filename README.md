@@ -221,17 +221,18 @@ cargo fmt --check
 `rust/tests/native_auth.rs` checks sign-in and the workspace lifecycle against a scripted platform API.
 `rust/tests/relay_peer.rs` starts the peer below with Node and drives the Rust client through it.
 
-## One relay peer and one contract for both clients
+## One relay peer for both clients, held to the published contract
 
 `tests/system/relay-peer.mjs` is the scripted relay both SDKs' tests connect to. It validates every frame a client
-sends, and every frame it sends itself, against `contract/aide-1.0.0.asyncapi.json`, a copy of the
+sends, and every frame it sends itself, against the
 [published AIDE contract](https://softmax.com/docs/static/aide/1.0.0/asyncapi.json). A request or an answer outside
 the contract fails the test of the client that sent it. The only frames it sends unvalidated are task and goal
 records carrying fields newer than the contract, which both clients must keep.
 
-AIDE 1.0.0 changes in place. `npm run check:contract` compares the copy with the published contract, and the
-`Published contract` workflow runs it daily. When it fails, run `npm run check:contract -- --update`, then
-`npm test` and the Rust tests: whatever no longer validates is what each client has to change.
+This repository keeps no copy of the contract, so there is nothing to drift: the peer fetches it from softmax.com
+when it starts, so these tests need the network. AIDE 1.0.0 changes in place, and both workflows also run daily, so
+a published change that either client no longer meets fails that client's tests without waiting for a pull request.
+When developing alongside an unpublished contract update, set `AIDE_CONTRACT=/path/to/asyncapi.json`.
 
 ## Task and goal records
 
