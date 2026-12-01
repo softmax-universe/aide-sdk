@@ -1,8 +1,8 @@
 ## Whose credential to use and which workspace it opens. There is no sign-in
-## here: the credential is the one the `softmax login` command saved.
+## here: the credential is the one the `softmax login` command saved. Nothing
+## here touches the network: the link makes the requests these describe.
 
-import std/[asyncdispatch, json, options, os, strutils]
-import transports
+import std/[json, options, os, strutils]
 
 const DefaultServer* = "https://softmax.com/api"
 
@@ -59,19 +59,17 @@ proc segment*(id: string): string =
     raise newException(WorkspaceError, "Softmax sent an unusable identifier")
   id
 
-proc authorized(token: string): seq[Header] =
-  @[("Authorization", "Bearer " & token)]
-
-proc workspaceOf(reply: HttpReply): Option[Workspace] =
-  if reply.status in [401, 403]:
+proc workspaceOf*(status: int, body: string): Option[Workspace] =
+  ## The workspace in the platform's answer to a lookup or a resume, or none
+  ## when the account has no workspace.
+  if status in [401, 403]:
     raise newException(SignedOutError, "Not signed in to Softmax")
-  if reply.status notin 200 .. 299:
+  if status notin 200 .. 299:
     raise newException(WorkspaceError,
-      "Softmax answered " & $reply.status & ": " & reply.body[0 ..<
-        min(reply.body.len, 300)])
+      "Softmax answered " & $status & ": " & body[0 ..< min(body.len, 300)])
   var record: JsonNode
   try:
-    record = parseJson(reply.body)
+    record = parseJson(body)
   except CatchableError:
     raise newException(WorkspaceError, "Softmax sent an unreadable workspace")
   if record.kind == JNull:
@@ -85,23 +83,16 @@ proc workspaceOf(reply: HttpReply): Option[Workspace] =
   discard segment(workspace.playerId)
   some(workspace)
 
-proc currentWorkspace*(server, token: string): Future[Option[Workspace]]
-    {.async.} =
-  ## The account's workspace, without waking or creating one.
-  return workspaceOf(await httpRequest("GET",
-    server & "/observatory/v2/hermes", authorized(token)))
-
 proc stopped*(workspace: Workspace): bool =
   workspace.status in ["stopping", "stopped", "suspended"]
 
-proc resumeWorkspace*(server, token: string,
-    workspace: Workspace): Future[Workspace] {.async.} =
-  ## Asks a stopped workspace to run again.
-  let resumed = workspaceOf(await httpRequest("PUT",
-    server & "/observatory/v2/cogents/" & segment(workspace.playerId) &
-      "/hermes/lifecycle",
-    authorized(token) & @[("Content-Type", "application/json")],
-    $(%*{"desired_state": "running"})))
-  if resumed.isNone:
-    raise newException(WorkspaceError, "Softmax resumed no workspace")
-  return resumed.get
+proc lookupUrl*(server: string): string =
+  ## Where a GET returns the account's workspace, without waking it.
+  server & "/observatory/v2/hermes"
+
+proc resumeUrl*(server: string, workspace: Workspace): string =
+  ## Where a PUT of `ResumeBody` asks a stopped workspace to run again.
+  server & "/observatory/v2/cogents/" & segment(workspace.playerId) &
+    "/hermes/lifecycle"
+
+const ResumeBody* = """{"desired_state":"running"}"""

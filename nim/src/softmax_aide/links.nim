@@ -5,18 +5,19 @@
 ## workspace, wakes it when it is stopped, binds a WebSocket to its relay and
 ## opens another after every loss. AIDE does not replay what a closed
 ## connection missed, so read state again on each `AideBound`.
+##
+## The network is windy's: its WebSocket and HTTP requests, the same ones a
+## game already uses. This module is only the protocol.
 
-import std/[asyncdispatch, json, monotimes, options, strutils, sysrand, tables]
-import transports, workspaces
+import std/[json, monotimes, options, strutils, sysrand, tables]
+import windy
+import workspaces
 
 const
   Subprotocol = "aide.1.0.0"
   # The relay expires a request after 30 seconds; a little longer here so
   # its own answer wins when both would fire.
   CallTimeout = 35.0
-  # A socket can die without a close ever arriving. Pinging finds that out.
-  PingEvery = 20.0
-  DeadAfter = 60.0
   OpeningTimeout = 30.0
   FirstRetry = 1.0
   LastRetry = 30.0
@@ -54,15 +55,17 @@ type
   AideLink* = ref object
     server, token, workspaceId: string
     foundWorkspace: bool
-    socket: WebSocket
+    socket: WebSocketHandle
+    request: HttpRequestHandle
+    connected, requesting: bool
     events*: seq[AideEvent] ## What arrived, oldest first. Take with `take`.
     status*: string         ## Where the link is, in words for the player.
     bound*: bool            ## Calls can be made.
     signedOut*: bool        ## Softmax refused the credential. No retry.
     closed, opening: bool
-    attempt, heard, maxMessageBytes: int
+    attempt, maxMessageBytes: int
     calls: Table[string, Call]
-    retryAt, delay, openingAt, heardAt, pingAt: float
+    retryAt, delay, openingAt: float
 
 proc clock(): float =
   float(getMonoTime().ticks) / 1_000_000_000
@@ -97,13 +100,20 @@ proc refusalOf(error: JsonNode): AideError =
     until: data{"until"}.getStr
   )
 
+proc release(link: AideLink) =
+  ## Lets go of the socket and of a request still under way.
+  if link.connected:
+    link.connected = false
+    link.socket.close()
+  if link.requesting:
+    link.requesting = false
+    link.request.cancel()
+
 proc drop(link: AideLink, why: string) =
   ## Ends the current attempt and schedules the next.
   inc link.attempt
   link.opening = false
-  if link.socket != nil:
-    link.socket.close()
-    link.socket = nil
+  link.release()
   for id, call in link.calls:
     link.events.add AideEvent(kind: AideRefusal, id: id, name: call.name,
       error: refusal("closed", "The connection to the cogent closed"))
@@ -147,71 +157,121 @@ proc route(link: AideLink, text: string) =
       link.events.add AideEvent(kind: AideResult, id: id, name: call.name,
         data: frame{"result"})
 
-proc run(link: AideLink, attempt: int) {.async.} =
-  ## One connection, from finding the workspace to the socket's end. A newer
-  ## attempt, or `close`, makes this one stop without touching the link.
+proc connect(link: AideLink) =
+  ## Opens the socket to the workspace's relay. Its first frame binds it.
+  let attempt = link.attempt
   template current(): bool = link.attempt == attempt and not link.closed
-  var why = ""
+  link.status = "Connecting to your cogent..."
+  var url: string
   try:
-    if link.workspaceId.len == 0:
-      link.status = "Finding your cogent..."
-      let found = await currentWorkspace(link.server, link.token)
-      if not current: return
-      if found.isNone:
-        raise newException(WorkspaceError,
-          "This Softmax account has no cogent yet. Start one at softmax.com.")
-      var workspace = found.get
-      if workspace.stopped:
-        link.status = "Waking your cogent..."
-        workspace = await resumeWorkspace(link.server, link.token, workspace)
-        if not current: return
-      link.workspaceId = workspace.id
-      link.foundWorkspace = true
-    link.status = "Connecting to your cogent..."
     # http becomes ws and https becomes wss.
-    let url = "ws" & link.server[4 .. ^1] &
-      "/observatory/v2/workspaces/" & segment(link.workspaceId) &
-      "/aide/1.0.0/frontend"
-    let socket = await openWebSocket(url, @[Subprotocol],
-      @[("Authorization", "Bearer " & link.token)])
+    url = "ws" & link.server[4 .. ^1] & "/observatory/v2/workspaces/" &
+      segment(link.workspaceId) & "/aide/1.0.0/frontend"
+  except WorkspaceError as error:
+    link.drop(error.msg)
+    return
+  let socket = openWebSocket(url, protocols = @[Subprotocol],
+    headers = @[HttpHeader(key: "Authorization",
+      value: "Bearer " & link.token)])
+  link.socket = socket
+  link.connected = true
+  socket.onMessage = proc(text: string, kind: WebSocketMessageKind) =
     if not current:
-      socket.close()
       return
-    link.socket = socket
-    # The relay's first frame binds the connection; nothing is sent before it.
-    let binding = parseJson(await socket.receive()){"binding"}
-    if not current: return
+    if link.bound:
+      link.route(text)
+      return
+    var binding: JsonNode
+    try:
+      binding = parseJson(text){"binding"}
+    except CatchableError:
+      binding = nil
     if binding == nil:
-      raise newException(TransportError,
-        "The workspace relay did not bind the connection")
+      link.drop("The workspace relay did not bind the connection.")
+      return
     link.maxMessageBytes =
       binding{"max_message_bytes"}.getInt(DefaultMaxMessageBytes)
     link.opening = false
     link.bound = true
     link.delay = FirstRetry
-    link.heard = socket.heard
-    link.heardAt = clock()
-    link.pingAt = link.heardAt + PingEvery
     link.status = "Connected to your cogent."
     link.events.add AideEvent(kind: AideBound)
-    while true:
-      let text = await socket.receive()
-      if not current: return
-      link.route(text)
-  except SignedOutError:
+  socket.onError = proc(message: string) =
     if current:
+      link.connected = false
+      link.drop(message)
+  socket.onClose = proc() =
+    if current:
+      link.connected = false
+      link.drop("The connection to your cogent closed.")
+
+proc ask(link: AideLink, verb, url, body: string,
+    answered: proc(workspace: Option[Workspace])) =
+  ## One request to the platform about the account's workspace.
+  let attempt = link.attempt
+  template current(): bool = link.attempt == attempt and not link.closed
+  var headers = @[HttpHeader(key: "Authorization",
+    value: "Bearer " & link.token)]
+  if body.len > 0:
+    headers.add HttpHeader(key: "Content-Type", value: "application/json")
+  let request = startHttpRequest(url, verb, headers, body)
+  link.request = request
+  link.requesting = true
+  request.onError = proc(message: string) =
+    if current:
+      link.requesting = false
+      link.drop(message)
+  request.onResponse = proc(response: HttpResponse) =
+    if not current:
+      return
+    link.requesting = false
+    var workspace: Option[Workspace]
+    try:
+      workspace = workspaceOf(response.code, response.body)
+    except SignedOutError:
       link.signedOut = true
-    why = "Not signed in to Softmax. Run `softmax login`."
-  except HttpStatusError as error:
-    if current and error.status in [401, 403]:
-      link.signedOut = true
-      why = "Not signed in to Softmax. Run `softmax login`."
-    else:
-      why = error.msg
-  except CatchableError as error:
-    why = error.msg
-  if current:
-    link.drop(why)
+      link.drop("Not signed in to Softmax. Run `softmax login`.")
+      return
+    except CatchableError as error:
+      link.drop(error.msg)
+      return
+    answered(workspace)
+
+proc start(link: AideLink) =
+  ## One connection, from finding the workspace to the socket's end. A newer
+  ## attempt, or `close`, makes this one's callbacks do nothing.
+  link.opening = true
+  link.openingAt = clock()
+  if link.workspaceId.len > 0:
+    link.connect()
+    return
+  link.status = "Finding your cogent..."
+  link.ask("GET", lookupUrl(link.server), "",
+    proc(found: Option[Workspace]) =
+      if found.isNone:
+        link.drop("This Softmax account has no cogent yet. " &
+          "Start one at softmax.com.")
+        return
+      proc use(workspace: Workspace) =
+        link.workspaceId = workspace.id
+        link.foundWorkspace = true
+        link.connect()
+      if not found.get.stopped:
+        use(found.get)
+        return
+      link.status = "Waking your cogent..."
+      var url: string
+      try:
+        url = resumeUrl(link.server, found.get)
+      except WorkspaceError as error:
+        link.drop(error.msg)
+        return
+      link.ask("PUT", url, ResumeBody,
+        proc(resumed: Option[Workspace]) =
+          if resumed.isNone:
+            link.drop("Softmax resumed no workspace.")
+          else:
+            use(resumed.get)))
 
 proc openAide*(token: string, server = softmaxServer(),
     workspaceId = ""): AideLink =
@@ -224,7 +284,8 @@ proc openAide*(token: string, server = softmaxServer(),
   if not (result.server.startsWith("http://") or
       result.server.startsWith("https://")):
     raise newException(ValueError, "The Softmax server is an http(s) address")
-  if token.len == 0:
+  if token.len == 0 or not token.allCharsInSet({'!' .. '~'}):
+    # None, or one that could not be a request header.
     result.signedOut = true
     result.status = "Not signed in to Softmax. Run `softmax login`."
 
@@ -236,30 +297,20 @@ proc close*(link: AideLink) =
   link.bound = false
   inc link.attempt
   link.calls.clear()
-  if link.socket != nil:
-    link.socket.close()
-    link.socket = nil
+  link.release()
 
 proc pump*(link: AideLink) =
   ## Moves the link along. Call it every frame; it never waits.
   if link == nil or link.closed:
     return
-  if hasPendingOperations():
-    poll(0)
+  when not defined(emscripten) and not defined(windows):
+    # A windowed program's pollEvents does this too; twice does no harm.
+    pollHttp()
   let now = clock()
   if link.opening:
     if now - link.openingAt > OpeningTimeout:
       link.drop("Connecting to your cogent timed out.")
   elif link.bound:
-    if link.socket.heard != link.heard:
-      link.heard = link.socket.heard
-      link.heardAt = now
-    if now - link.heardAt > DeadAfter:
-      link.drop("Your cogent's workspace stopped answering.")
-      return
-    if now >= link.pingAt:
-      link.socket.ping()
-      link.pingAt = now + PingEvery
     var expired: seq[string]
     for id, call in link.calls:
       if now >= call.deadline:
@@ -270,9 +321,7 @@ proc pump*(link: AideLink) =
       link.events.add AideEvent(kind: AideRefusal, id: id, name: call.name,
         error: refusal("timeout", "The cogent did not answer in time"))
   elif not link.signedOut and now >= link.retryAt:
-    link.opening = true
-    link.openingAt = now
-    asyncCheck link.run(link.attempt)
+    link.start()
 
 proc take*(link: AideLink): seq[AideEvent] =
   ## Everything that arrived since the last call, oldest first.

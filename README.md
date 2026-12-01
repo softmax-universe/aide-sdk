@@ -75,9 +75,10 @@ Files in `rust/` retain the source crate's [GPL-3.0-or-later license](rust/LICEN
 
 ## Native Nim client
 
-The `softmax_aide` package in [nim](nim/) is the AIDE client for a program with a frame loop, such as a game. It uses
-the Nim standard library alone: open a link, call `pump` every frame, and take what arrived. Nothing blocks and
-nothing calls back.
+The `softmax_aide` package in [nim](nim/) is the AIDE client for a program with a frame loop, such as a game: open a
+link, call `pump` every frame, and take what arrived. Nothing blocks and nothing calls back. It is only the protocol.
+The network is [windy](https://github.com/treeform/windy)'s WebSocket and HTTP requests, which a Polyworld game
+already uses.
 
 ```nim
 import softmax_aide
@@ -100,10 +101,11 @@ It does not create a workspace for an account without one. A call returns its re
 `AideRefusal` arrives under that id. Pass the same id again after a `closed` or `timeout` refusal to learn what
 became of the first.
 
-Build with `-d:ssl`. Nim's asynchronous TLS sockets verify a certificate's chain but not that it belongs to the host
-asked for, so the client checks that itself before it sends the credential. The WebSocket client is its own, because
-the credential travels in a request header and the relay requires a subprotocol. Files in `nim/` are under the
-[MIT License](LICENSE).
+Build with `-d:ssl`. The relay requires a subprotocol and reads the credential from a request header, and the
+credential must go only to a host whose certificate names it. windy does all three from
+[treeform/windy#220](https://github.com/treeform/windy/pull/220) on; an earlier windy does not compile with this
+package. A link does not ping: like the TypeScript client, it learns of a lost connection when the socket closes or
+a call times out. Files in `nim/` are under the [MIT License](LICENSE).
 
 ## Runtimes
 
@@ -251,12 +253,12 @@ cargo fmt --check
 
 `rust/rust-toolchain.toml` names the Rust release these run with, here and in CI; `rustup` installs it on first use.
 
-The Nim client, with Nim 2.2 and the same `npm ci`:
+The Nim client, with Nim 2.2, the same `npm ci`, and a windy checkout as described above:
 
 ```sh
 cd nim
-nim r --path:src tests/test_workspaces.nim
-nim r --path:src tests/test_relay_peer.nim
+nim r --path:src --path:../../windy/src tests/test_workspaces.nim
+nim r --path:src --path:../../windy/src tests/test_relay_peer.nim
 ```
 `rust/tests/native_auth.rs` checks sign-in and the workspace lifecycle against a scripted platform API.
 `rust/tests/relay_peer.rs` starts the peer below with Node and drives the Rust client through it, and

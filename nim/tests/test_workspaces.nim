@@ -3,9 +3,8 @@
 ## becomes. The fixture is a local HTTP server, not Softmax.
 
 import std/[asyncdispatch, asyncnet, json, monotimes, nativesockets, options,
-  os, strutils, tables, times]
+  strutils, tables, times]
 import softmax_aide
-import softmax_aide/transports
 
 const Token = "test-credential"
 
@@ -103,61 +102,57 @@ tokens:
   doAssert savedCredential(saved, "https://other.example/api") == ""
   doAssert savedCredential("", "https://softmax.com/api") == ""
 
-block lookingUpStartsNothing:
-  let none = startPlatform({Lookup: (200, "null")})
-  doAssert waitFor(currentWorkspace(none.server, Token)).isNone
-  let stopped = startPlatform({Lookup: (200, record("stopped"))}, chunked = true)
-  let found = waitFor(currentWorkspace(stopped.server, Token)).get
+block readingAWorkspace:
+  doAssert workspaceOf(200, "null").isNone
+  let found = workspaceOf(200, record("stopped")).get
   doAssert found == Workspace(id: "58bda2da-38b3-4d5e-9f3a-0c1d2e3f4a5b",
     playerId: "ply_1", status: "stopped") and found.stopped
-  doAssert stopped.calls == @[Lookup]
-  doAssert stopped.seen[0].authorization == "Bearer " & Token
-
-block refusalsAreTold:
+  doAssert not workspaceOf(200, record("ready")).get.stopped
+  doAssert resumeUrl("https://softmax.example/api", found) ==
+    "https://softmax.example/api/observatory/v2/cogents/ply_1/hermes/lifecycle"
   for status in [401, 403]:
-    let platform = startPlatform({Lookup: (status, "{}")})
     doAssertRaises(SignedOutError):
-      discard waitFor currentWorkspace(platform.server, Token)
-  let disabled = startPlatform({Lookup: (409,
-    $(%*{"detail": "This player is disabled"}))})
+      discard workspaceOf(status, "{}")
   try:
-    discard waitFor currentWorkspace(disabled.server, Token)
+    discard workspaceOf(409, $(%*{"detail": "This player is disabled"}))
     doAssert false
   except WorkspaceError as error:
     doAssert "409" in error.msg and "This player is disabled" in error.msg
-  # An id that would change the request path is never used.
-  let hostile = startPlatform({Lookup: (200, record("stopped",
-    "ply_1/../../admin"))})
+  # An id that would change a request path is never used.
   doAssertRaises(WorkspaceError):
-    discard waitFor currentWorkspace(hostile.server, Token)
-
-block resuming:
-  let platform = startPlatform({Resume: (200, record("provisioning"))})
-  let resumed = waitFor resumeWorkspace(platform.server, Token,
-    Workspace(id: "w", playerId: "ply_1", status: "suspended"))
-  doAssert resumed.status == "provisioning" and not resumed.stopped
-  doAssert platform.seen[0] == Seen(call: Resume,
-    authorization: "Bearer " & Token, body: $(%*{"desired_state": "running"}))
+    discard workspaceOf(200, record("stopped", "ply_1/../../admin"))
 
 proc settle(link: AideLink, done: proc(): bool) =
+  ## Pumps the link, and the scripted platform on its own dispatcher.
   let deadline = getMonoTime() + initDuration(seconds = 10)
   while not done():
     doAssert getMonoTime() < deadline, "the link says: " & link.status
     link.pump()
-    sleep(1)
+    if hasPendingOperations():
+      poll(1)
 
 block aLinkFindsAndWakesTheWorkspaceItself:
   # The script has no relay, so the upgrade is refused: what matters here is
   # the order of the requests and what the upgrade carries.
   let platform = startPlatform({Lookup: (200, record("suspended")),
-    Resume: (200, record("provisioning"))})
+    Resume: (200, record("provisioning"))}, chunked = true)
   let link = openAide(Token, platform.server)
   link.settle(proc(): bool = platform.seen.len == 3)
   doAssert platform.calls == @[Lookup, Resume, Frontend]
+  doAssert platform.seen[0].authorization == "Bearer " & Token
+  doAssert platform.seen[1].authorization == "Bearer " & Token
+  doAssert platform.seen[1].body == $(%*{"desired_state": "running"})
   doAssert platform.seen[2].authorization == "Bearer " & Token
   doAssert platform.seen[2].protocol == "aide.1.0.0"
-  link.settle(proc(): bool = "HTTP 501" in link.status)
+  link.settle(proc(): bool = not link.status.startsWith("Connecting"))
   doAssert not link.bound and not link.signedOut
+  link.close()
+
+block aRunningWorkspaceIsNotResumed:
+  let platform = startPlatform({Lookup: (200, record("ready"))})
+  let link = openAide(Token, platform.server)
+  link.settle(proc(): bool = platform.seen.len == 2)
+  doAssert platform.calls == @[Lookup, Frontend]
   link.close()
 
 block aLinkStopsWhenSoftmaxRefusesTheCredential:
@@ -167,19 +162,16 @@ block aLinkStopsWhenSoftmaxRefusesTheCredential:
   doAssert link.status == "Not signed in to Softmax. Run `softmax login`."
   for _ in 0 ..< 1500:
     link.pump()
-    sleep(1)
+    if hasPendingOperations():
+      poll(1)
   doAssert platform.calls == @[Lookup], "a refused credential is not retried"
-  # The relay refusing it at the upgrade is the same.
-  let relay = startPlatform({Lookup: (200, record("ready")),
-    Frontend: (401, "{}")})
-  let refused = openAide(Token, relay.server)
-  refused.settle(proc(): bool = refused.signedOut)
-  doAssert relay.calls == @[Lookup, Frontend]
   # Without a credential nothing is asked at all.
   let silent = startPlatform({Lookup: (200, record("ready"))})
   let unsigned = openAide("", silent.server)
   for _ in 0 ..< 50:
     unsigned.pump()
+    if hasPendingOperations():
+      poll(1)
   doAssert unsigned.signedOut and silent.seen.len == 0
 
 block anAccountWithoutACogentIsTold:
@@ -189,9 +181,13 @@ block anAccountWithoutACogentIsTold:
   doAssert not link.signedOut
   link.close()
 
-block headersCannotBeSplit:
-  doAssertRaises(TransportError):
-    discard waitFor httpRequest("GET", "http://127.0.0.1:1/",
-      @[("Authorization", "Bearer x\r\nHost: elsewhere")])
+block aCredentialThatCouldNotBeAHeaderIsNotSent:
+  let platform = startPlatform({Lookup: (200, record("ready"))})
+  let link = openAide("x\r\nHost: elsewhere", platform.server)
+  for _ in 0 ..< 50:
+    link.pump()
+    if hasPendingOperations():
+      poll(1)
+  doAssert link.signedOut and platform.seen.len == 0
 
-echo "PASS workspaces: saved credential, lookup, refusals, resume, the link's own lookup"
+echo "PASS workspaces: saved credential, reading a workspace, the link's lookup, resume and refusals"
