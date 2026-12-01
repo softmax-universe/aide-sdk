@@ -207,6 +207,33 @@ failed-handshake recovery, binding, notifications, rejected requests, answered a
 interrupted delivery and retry identity. The peer is a protocol fixture,
 not an AIDE workspace; this test does not establish hosted authentication or model execution.
 
+The native crate, with Rust through `rustup` and the same `npm ci`:
+
+```sh
+cd rust
+cargo test --locked
+cargo test --locked --no-default-features
+cargo clippy --locked --all-targets -- -D warnings
+cargo fmt --check
+```
+
+`rust/rust-toolchain.toml` names the Rust release these run with, here and in CI; `rustup` installs it on first use.
+`rust/tests/native_auth.rs` checks sign-in and the workspace lifecycle against a scripted platform API.
+`rust/tests/relay_peer.rs` starts the peer below with Node and drives the Rust client through it.
+
+## One relay peer for both clients, held to the published contract
+
+`tests/system/relay-peer.mjs` is the scripted relay both SDKs' tests connect to. It validates every frame a client
+sends, and every frame it sends itself, against the
+[published AIDE contract](https://softmax.com/docs/static/aide/1.0.0/asyncapi.json). A request or an answer outside
+the contract fails the test of the client that sent it. The only frames it sends unvalidated are task and goal
+records carrying fields newer than the contract, which both clients must keep.
+
+This repository keeps no copy of the contract, so there is nothing to drift: the peer fetches it from softmax.com
+when it starts, so these tests need the network. AIDE 1.0.0 changes in place, and both workflows also run daily, so
+a published change that either client no longer meets fails that client's tests without waiting for a pull request.
+When developing alongside an unpublished contract update, set `AIDE_CONTRACT=/path/to/asyncapi.json`.
+
 ## Task and goal records
 
 The relay validates work records against the canonical AIDE AsyncAPI before forwarding them. The SDK keeps all record fields in snapshots and upserts, including fields added after the SDK was built. Helpers such as `changedWork` interpret a relay notification and assume its record has passed that validation. Validate data from other sources, such as browser storage, at the host's input boundary.
