@@ -1,12 +1,13 @@
 {
   "name": "@softmax-universe/aide",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "type": "module",
   "description": "TypeScript client for the Softmax-hosted AIDE workspace relay",
-  "license": "UNLICENSED",
+  "license": "(MIT AND Apache-2.0)",
   "files": [
     "dist",
     "README.md",
+    "LICENSE",
     "OPENAI-LICENSE.txt"
   ],
   "exports": {
@@ -50,6 +51,7 @@
     "url": "git+https://github.com/softmax-universe/aide-sdk.git"
   },
   "publishConfig": {
-    "registry": "https://npm.pkg.github.com"
+    "registry": "https://registry.npmjs.org",
+    "access": "public"
   }
 }

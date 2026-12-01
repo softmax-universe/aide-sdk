@@ -7,6 +7,15 @@ The SDK discovers and starts the account's workspace and connects to its AIDE re
 reconnection, typed notifications and persistent pending messages. The application owns presentation and the platform
 authorizes requests.
 
+## Install
+
+```sh
+npm install @softmax-universe/aide
+```
+
+The package uses the public npm registry. If a project maps the entire `@softmax-universe` scope to GitHub Packages
+for other private packages, install the SDK using its public npm tarball URL in that project.
+
 ## Website sign-in
 
 An external website can mount the Node server entry's fetch handler at `/softmax-cogent`. Send the browser to
@@ -187,8 +196,9 @@ Run `npm run generate:work-types` to compile the public AsyncAPI Task and Goal s
 
 Extracted from `softmax-universe/softmax` revision `c1aca35df0`, from
 `packages/softmax-ide/lib/relay/{aide,agent-contract}.ts`. It follows the published AIDE 1.0.0 contract
-(`workspaces/web/docs/public/static/aide/1.0.0/` in that repository) as of revision `f4900b7604`. OpenAI message schemas retain their upstream license in
-`OPENAI-LICENSE.txt`. This repository is initially private; no public distribution or license grant is implied.
+(`workspaces/web/docs/public/static/aide/1.0.0/` in that repository) as of revision `f4900b7604`. Softmax licenses its SDK implementation under the [MIT License](LICENSE).
+The embedded OpenAI message schemas and their generated declarations retain the [Apache License 2.0](OPENAI-LICENSE.txt).
+Both license files ship in the npm package.
 
 The full first delivery milestone additionally requires the current frontend and an independently installed Orbi demo
 to sign in and complete a retained conversation against a real workspace. Passing package checks alone is insufficient.
