@@ -12,14 +12,15 @@
  *  - the first handshake is refused; every later one is bound;
  *  - each binding announces the backend and asks for `browser.snapshot`, which a client refuses as `unsupported`;
  *  - the first `chat.send` is committed and its connection closed before the answer; the same id on the next
- *    connection gets the original receipt;
+ *    connection gets the original receipt, then the cogent's reply as `chat.message` and `chat.finished`;
  *  - the second binding asks `clarification.request` (to be taken, then answered with `clarification.response`) and
- *    `policy.create` (to be refused as `forbidden`, message `Declined`);
+ *    `policy.create` (to be refused; the report carries the refusal for the client's test to judge);
  *  - the first `surface.event` that is not a client guide is refused as `starting`, the backend goes away and comes
  *    back 250 ms later, and the request sent again is answered;
  *  - `state.list` of tasks or goals returns a record with fields newer than the contract, then pushes its upsert;
  *  - `chat.cancel` is refused as `paused`;
- *  - `session.open`, `chat.history`, `chat.events`, `state.get`, `task.cancel` and `input.respond` get fixed answers.
+ *  - `chat.history` returns the user's message and the cogent's reply once the send is acknowledged;
+ *  - `session.open`, `chat.events`, `state.get`, `task.cancel` and `input.respond` get fixed answers.
  *
  * Run as a program for a client in another language: it prints `{"port": n}`, serves until its standard input
  * ends, then prints the report as one JSON line.
@@ -86,12 +87,17 @@ export async function startRelayPeer() {
     /** What each bound connection asked for: `{ path, authorization, testClient }`. */
     connections: [],
     announcedAt: undefined, answeredAt: undefined,
+    /** The error the client refused `policy.create` with. */
+    policyRefusal: undefined,
   }
   const receipts = new Map()
+  /** The session's message records, once the send is acknowledged. */
+  const history = []
   const server = new WebSocketServer({
     port: 0, host: '127.0.0.1', handleProtocols: () => 'aide.1.0.0',
-    // A failed upgrade must recover without crashing a native client's process.
-    verifyClient: () => ++state.handshakes > 1,
+    // A failed upgrade must recover without crashing a native client's process. It is refused as a server fault:
+    // 401 would mean the credential, which no client retries.
+    verifyClient: (_, verdict) => verdict(++state.handshakes > 1, 503, 'Service Unavailable'),
   })
 
   server.on('connection', (socket, request) => {
@@ -131,8 +137,10 @@ export async function startRelayPeer() {
         inContract(schemaOf(asked.method, 'Reply'), frame, 'The client')
         if (asked === asks.snapshot) assert.equal(frame.error?.data?.code, 'unsupported')
         if (asked === asks.question) assert.deepEqual(frame.result, { accepted: true })
-        if (asked === asks.policy)
-          assert.deepEqual(frame.error, { code: -32000, message: 'Declined', data: { code: 'forbidden' } })
+        if (asked === asks.policy) {
+          assert(frame.error, 'This script has no policy store: the client refuses policy.create')
+          state.policyRefusal = frame.error
+        }
         asked.done = true
         asked.answered.resolve()
         return
@@ -150,7 +158,17 @@ export async function startRelayPeer() {
             socket.close(1012, 'Restart')
             return
           }
-          return answer(frame, receipts.get(frame.id))
+          answer(frame, receipts.get(frame.id))
+          // The user's message and the cogent's reply to it are now the session's history.
+          if (!history.length) {
+            const record = { session_id: sessionId, request_id: frame.id }
+            history.push(
+              { ...record, id: 'example-message', sequence: 1, message: params.messages[0] },
+              { ...record, id: 'example-reply', sequence: 2, message: { role: 'assistant', content: 'Hello back.' } }
+            )
+          }
+          notify('chat.message', history[1])
+          return notify('chat.finished', { session_id: sessionId, request_id: frame.id, status: 'completed' })
         case 'chat.cancel':
           return refuse(frame, 'Owner paused the workspace', { code: 'paused' })
         case 'clarification.response':
@@ -184,7 +202,13 @@ export async function startRelayPeer() {
         case 'session.open':
           return answer(frame, { session })
         case 'chat.history':
-          return answer(frame, { items: [], next_cursor: null })
+          // Forward from a sequence, oldest first; otherwise the newest page, newest first.
+          return answer(frame, {
+            items: 'after_sequence' in params
+              ? history.filter(record => record.sequence > params.after_sequence)
+              : history.toReversed(),
+            next_cursor: null,
+          })
         case 'chat.events':
           return answer(frame, {
             session_id: params.session_id, request_id: params.request_id, events: [], next: params.after, done: true,
@@ -209,6 +233,7 @@ export async function startRelayPeer() {
     report: () => ({
       handshakes: state.handshakes, bindings: state.bindings, effects: state.effects,
       requests: state.requests, wakeAttempts: state.wakeAttempts, connections: state.connections,
+      policyRefusal: state.policyRefusal ?? null,
       answered: Object.fromEntries(Object.entries(asks).map(([name, { done }]) => [name, done])),
     }),
     async close() {

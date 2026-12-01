@@ -73,6 +73,40 @@ notifications, requests and disconnection. Reconnect and reread session state af
 The native implementation was extracted from [pomme-softmax at 3f5514e](https://github.com/softmax-universe/pomme-softmax/tree/3f5514ec733b7e4f0e6ca62b1bf2ba1a48d6de71/pomme-softmax).
 Files in `rust/` retain the source crate's [GPL-3.0-or-later license](rust/LICENSE). They are excluded from the npm package.
 
+## Native Nim client
+
+The `softmax_aide` package in [nim](nim/) is the AIDE client for a program with a frame loop, such as a game: open a
+link, call `pump` every frame, and take what arrived. Nothing blocks and nothing calls back. It is only the protocol.
+The network is [windy](https://github.com/treeform/windy)'s WebSocket and HTTP requests, which a Polyworld game
+already uses.
+
+```nim
+import softmax_aide
+
+let link = openAide(softmaxCredential())
+while running:
+  link.pump()
+  for event in link.take():
+    case event.kind
+    of AideBound: discard link.sessionOpen(openId, AideScope(), "example-game", "game")
+    of AideNotification: show(event.name, event.data)
+    of AideRequest: link.refuse(event.id, "unsupported", "Not offered here.")
+    else: discard
+```
+
+There is no sign-in. `softmaxCredential()` is the credential `softmax login` saved for the server in
+`SOFTMAX_API_URL`, or `SOFTMAX_TOKEN`. The link looks up the account's workspace, resumes it when it is stopped,
+binds the relay, and opens another connection after every loss; `status` says where it is in words for the player.
+It does not create a workspace for an account without one. A call returns its request id, and its `AideResult` or
+`AideRefusal` arrives under that id. Pass the same id again after a `closed` or `timeout` refusal to learn what
+became of the first.
+
+Build with `-d:ssl`. The relay requires a subprotocol and reads the credential from a request header, and the
+credential must go only to a host whose certificate names it. windy does all three from
+[treeform/windy#220](https://github.com/treeform/windy/pull/220) on; an earlier windy does not compile with this
+package. A link does not ping: like the TypeScript client, it learns of a lost connection when the socket closes or
+a call times out. Files in `nim/` are under the [MIT License](LICENSE).
+
 ## Runtimes
 
 The core has no DOM, React, cookie, or browser-storage dependency. It uses standard JavaScript APIs:
@@ -218,19 +252,28 @@ cargo fmt --check
 ```
 
 `rust/rust-toolchain.toml` names the Rust release these run with, here and in CI; `rustup` installs it on first use.
+
+The Nim client, with Nim 2.2, the same `npm ci`, and a windy checkout as described above:
+
+```sh
+cd nim
+nim r --path:src --path:../../windy/src tests/test_workspaces.nim
+nim r --path:src --path:../../windy/src tests/test_relay_peer.nim
+```
 `rust/tests/native_auth.rs` checks sign-in and the workspace lifecycle against a scripted platform API.
-`rust/tests/relay_peer.rs` starts the peer below with Node and drives the Rust client through it.
+`rust/tests/relay_peer.rs` starts the peer below with Node and drives the Rust client through it, and
+`nim/tests/test_relay_peer.nim` does the same for the Nim client.
 
-## One relay peer for both clients, held to the published contract
+## One relay peer for every client, held to the published contract
 
-`tests/system/relay-peer.mjs` is the scripted relay both SDKs' tests connect to. It validates every frame a client
+`tests/system/relay-peer.mjs` is the scripted relay all three clients' tests connect to. It validates every frame a client
 sends, and every frame it sends itself, against the
 [published AIDE contract](https://softmax.com/docs/static/aide/1.0.0/asyncapi.json). A request or an answer outside
 the contract fails the test of the client that sent it. The only frames it sends unvalidated are task and goal
 records carrying fields newer than the contract, which both clients must keep.
 
 This repository keeps no copy of the contract, so there is nothing to drift: the peer fetches it from softmax.com
-when it starts, so these tests need the network. AIDE 1.0.0 changes in place, and both workflows also run daily, so
+when it starts, so these tests need the network. AIDE 1.0.0 changes in place, and the test workflows also run daily, so
 a published change that either client no longer meets fails that client's tests without waiting for a pull request.
 When developing alongside an unpublished contract update, set `AIDE_CONTRACT=/path/to/asyncapi.json`.
 

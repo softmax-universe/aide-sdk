@@ -95,6 +95,7 @@ void message; void invalid; void connection; void createSocket; void answers
   assert.deepEqual(question, { params: { prompt: 'Which league?', scope }, id: asks.question.id })
   await asks.question.answered.promise
   await asks.policy.answered.promise
+  assert.deepEqual(state.policyRefusal, { code: -32000, message: 'Declined', data: { code: 'forbidden' } })
   assert.deepEqual(
     await link.call('clarification.response', { request_id: question.id, answer: 'The autumn league.', scope }),
     { applied: true })

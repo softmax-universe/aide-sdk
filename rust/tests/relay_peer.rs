@@ -179,6 +179,21 @@ async fn the_client_keeps_the_contract_with_the_scripted_relay() {
         receipt,
         json!({ "accepted": true, "session_id": SESSION, "request_id": send_id })
     );
+    // The cogent's reply follows as notifications.
+    let (method, reply) = notification(&mut events).await;
+    assert_eq!(method, "chat.message");
+    assert_eq!(reply["request_id"], send_id);
+    assert_eq!(
+        reply["message"],
+        json!({ "role": "assistant", "content": "Hello back." })
+    );
+    assert_eq!(
+        notification(&mut events).await,
+        (
+            "chat.finished".to_owned(),
+            json!({ "session_id": SESSION, "request_id": send_id, "status": "completed" })
+        )
+    );
     assert_eq!(
         aide.clarification_response(
             question_id.as_str().unwrap(),
@@ -251,14 +266,17 @@ async fn the_client_keeps_the_contract_with_the_scripted_relay() {
         aide.state_get("sessions", SESSION).await.unwrap()["item"],
         session
     );
-    assert!(
-        aide.chat_history(SESSION, None, 50)
-            .await
-            .unwrap()
-            .is_empty()
+    // The newest page comes newest first; reading forward, oldest first.
+    let newest = aide.chat_history(SESSION, None, 50).await.unwrap();
+    assert_eq!(newest.len(), 2);
+    assert_eq!(newest[0], reply);
+    assert_eq!(newest[1]["message"]["role"], "user");
+    assert_eq!(
+        aide.chat_history(SESSION, Some(1), 50).await.unwrap(),
+        std::slice::from_ref(&reply)
     );
     assert!(
-        aide.chat_history(SESSION, Some(7), 50)
+        aide.chat_history(SESSION, Some(2), 50)
             .await
             .unwrap()
             .is_empty()
@@ -314,6 +332,10 @@ async fn the_client_keeps_the_contract_with_the_scripted_relay() {
     assert_eq!(
         report["answered"],
         json!({ "snapshot": true, "question": true, "policy": true })
+    );
+    assert_eq!(
+        report["policyRefusal"],
+        json!({ "code": -32000, "message": "Declined", "data": { "code": "forbidden" } })
     );
     for connection in report["connections"].as_array().unwrap() {
         assert_eq!(
