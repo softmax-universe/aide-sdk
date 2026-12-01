@@ -52,6 +52,27 @@ const link = workspaces.link(workspace.provisioning_id, location.origin, authori
 const running = link.run()
 ```
 
+## Native Rust client
+
+The `softmax-aide` crate in [rust](rust/) implements the native AIDE WebSocket client. Its default
+`native-auth` feature adds browser sign-in through a state-bound loopback callback, account lookup and workspace
+provisioning and resume. A relay-only application can disable the default features.
+
+```rust
+let endpoints = softmax_aide::Endpoints::default();
+let http = reqwest::Client::new();
+let token = softmax_aide::sign_in::browser_sign_in(&http, &endpoints, open_browser).await?;
+let workspace = softmax_aide::workspace::ensure_running(&http, &endpoints, &token).await?;
+let (link, mut events) = softmax_aide::aide::connect(&endpoints, &token, &workspace.id).await?;
+```
+
+The application opens the browser and owns credential storage, session selection and the reconnect policy. Use
+`workspace::current` for a passive lookup. `aide::connect` returns after binding the socket; the receiver delivers
+notifications, requests and disconnection. Reconnect and reread session state after a disconnection.
+
+The native implementation was extracted from [pomme-softmax at 3f5514e](https://github.com/softmax-universe/pomme-softmax/tree/3f5514ec733b7e4f0e6ca62b1bf2ba1a48d6de71/pomme-softmax).
+Files in `rust/` retain the source crate's [GPL-3.0-or-later license](rust/LICENSE). They are excluded from the npm package.
+
 ## Runtimes
 
 The core has no DOM, React, cookie, or browser-storage dependency. It uses standard JavaScript APIs:
@@ -196,7 +217,7 @@ Run `npm run generate:work-types` to compile the public AsyncAPI Task and Goal s
 
 Extracted from `softmax-universe/softmax` revision `c1aca35df0`, from
 `packages/softmax-ide/lib/relay/{aide,agent-contract}.ts`. It follows the published AIDE 1.0.0 contract
-(`workspaces/web/docs/public/static/aide/1.0.0/` in that repository) as of revision `f4900b7604`. Softmax licenses its SDK implementation under the [MIT License](LICENSE).
+(`workspaces/web/docs/public/static/aide/1.0.0/` in that repository) as of revision `f4900b7604`. Softmax licenses the TypeScript SDK implementation under the [MIT License](LICENSE).
 The embedded OpenAI message schemas and their generated declarations retain the [Apache License 2.0](OPENAI-LICENSE.txt).
 Both license files ship in the npm package.
 
