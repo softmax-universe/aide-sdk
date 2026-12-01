@@ -169,6 +169,13 @@ async fn the_client_keeps_the_contract_with_the_scripted_relay() {
     let (policy_id, policy) = request(&mut events, "policy.create").await;
     assert_eq!(policy["name"], "collector");
     aide.reply(policy_id, Err(refusal("forbidden", "Declined")));
+    // This client holds no policies: it has none to update or to list.
+    let (update_id, update) = request(&mut events, "policy.update").await;
+    assert_eq!(update["blob"]["text"], "pass again");
+    aide.reply(update_id, Err(refusal("not_found", "No such policy")));
+    let (list_id, list) = request(&mut events, "policy.list").await;
+    assert_eq!(list, json!({ "scope": scope.to_json() }));
+    aide.reply(list_id, Ok(json!({ "items": [] })));
 
     // The same id again recovers the receipt of the send whose answer was lost.
     let receipt = aide
@@ -331,11 +338,22 @@ async fn the_client_keeps_the_contract_with_the_scripted_relay() {
     assert_eq!(attempts[0], attempts[1], "the repeat is the same request");
     assert_eq!(
         report["answered"],
-        json!({ "snapshot": true, "question": true, "policy": true })
+        json!({
+            "snapshot": true, "question": true, "policy": true,
+            "policyUpdate": true, "policyList": true
+        })
     );
     assert_eq!(
-        report["policyRefusal"],
-        json!({ "code": -32000, "message": "Declined", "data": { "code": "forbidden" } })
+        report["policyAnswers"],
+        json!({
+            "policy.create": { "error": {
+                "code": -32000, "message": "Declined", "data": { "code": "forbidden" }
+            } },
+            "policy.update": { "error": {
+                "code": -32000, "message": "No such policy", "data": { "code": "not_found" }
+            } },
+            "policy.list": { "result": { "items": [] } },
+        })
     );
     for connection in report["connections"].as_array().unwrap() {
         assert_eq!(
@@ -343,5 +361,7 @@ async fn the_client_keeps_the_contract_with_the_scripted_relay() {
             format!("/api/observatory/v2/workspaces/{WORKSPACE}/aide/1.0.0/frontend")
         );
         assert_eq!(connection["authorization"], format!("Bearer {TOKEN}"));
+        assert_eq!(connection["credential"], "header");
+        assert_eq!(connection["subprotocol"], "aide.1.0.0");
     }
 }

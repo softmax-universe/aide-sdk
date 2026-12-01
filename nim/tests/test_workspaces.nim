@@ -133,7 +133,7 @@ proc settle(link: AideLink, done: proc(): bool) =
 
 block aLinkFindsAndWakesTheWorkspaceItself:
   # The script has no relay, so the upgrade is refused: what matters here is
-  # the order of the requests and what the upgrade carries.
+  # the order of the requests and that the upgrade carries no credential.
   let platform = startPlatform({Lookup: (200, record("suspended")),
     Resume: (200, record("provisioning"))}, chunked = true)
   let link = openAide(Token, platform.server)
@@ -142,8 +142,9 @@ block aLinkFindsAndWakesTheWorkspaceItself:
   doAssert platform.seen[0].authorization == "Bearer " & Token
   doAssert platform.seen[1].authorization == "Bearer " & Token
   doAssert platform.seen[1].body == $(%*{"desired_state": "running"})
-  doAssert platform.seen[2].authorization == "Bearer " & Token
-  doAssert platform.seen[2].protocol == "aide.1.0.0"
+  # The socket is a plain one: the credential follows in its first frame.
+  doAssert platform.seen[2].authorization == ""
+  doAssert platform.seen[2].protocol == ""
   link.settle(proc(): bool = not link.status.startsWith("Connecting"))
   doAssert not link.bound and not link.signedOut
   link.close()

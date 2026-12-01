@@ -57,6 +57,9 @@ proc binds(link: AideLink) =
   link.refuse(link.expect(AideRequest, "browser.snapshot").id, "unsupported",
     "This client doesn't support browser.snapshot.")
 
+# This client can send no request header, so the relay must take its
+# credential from its first frame, as the platform does.
+putEnv("RELAY_PEER_REQUIRES_AUTH", "1")
 doAssert dirExists(Root / "node_modules" / "ws"),
   "The scripted relay needs its packages: run `npm ci` in " & Root
 let peer = startProcess("node", args = [Root / "tests/system/relay-peer.mjs"],
@@ -88,6 +91,14 @@ link.reply(question.id, %*{"accepted": true})
 let policy = link.expect(AideRequest, "policy.create")
 doAssert policy.data["name"].getStr == "collector"
 link.refuse(policy.id, "forbidden", "Declined")
+# This client holds no policies: it has none to update or to list. A policy
+# it could not use at all is rejected with the reason.
+let update = link.expect(AideRequest, "policy.update")
+doAssert update.data["blob"]["text"].getStr == "pass again"
+link.reject(update.id, "line 1: PASS is not a statement")
+let listing = link.expect(AideRequest, "policy.list")
+doAssert listing.data == %*{"scope": scope.toJson}
+link.reply(listing.id, %*{"items": []})
 
 # The same id again recovers the receipt of the send whose answer was lost.
 discard link.chatSend(Session, "Hello", id = sendId)
@@ -179,12 +190,18 @@ doAssert report["requests"].len == 2 and
   "the repeat is the same request"
 doAssert report["wakeAttempts"][0] == report["wakeAttempts"][1],
   "the repeat is the same request"
-doAssert report["answered"] ==
-  %*{"snapshot": true, "question": true, "policy": true}
-doAssert report["policyRefusal"] == %*{"code": -32000, "message": "Declined",
-  "data": {"code": "forbidden"}}
+doAssert report["answered"] == %*{"snapshot": true, "question": true,
+  "policy": true, "policyUpdate": true, "policyList": true}
+doAssert report["policyAnswers"] == %*{
+  "policy.create": {"error": {"code": -32000, "message": "Declined",
+    "data": {"code": "forbidden"}}},
+  "policy.update": {"error": {"code": -32602,
+    "message": "line 1: PASS is not a statement"}},
+  "policy.list": {"result": {"items": []}}}
 for connection in report["connections"]:
   doAssert connection["path"].getStr ==
     "/api/observatory/v2/workspaces/" & Workspace & "/aide/1.0.0/frontend"
   doAssert connection["authorization"].getStr == "Bearer " & Token
+  doAssert connection["credential"].getStr == "message"
+  doAssert connection["subprotocol"].kind == JNull, "a plain WebSocket"
 echo "PASS relay peer: bind, refused handshake, lost answer, requests of the frontend, starting workspace, every helper"
