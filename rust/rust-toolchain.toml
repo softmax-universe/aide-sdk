@@ -1,0 +1,8 @@
+# The compiler, formatter and linter CI checks with. `clippy -D warnings` and
+# `cargo fmt --check` change their minds between releases, so move this on
+# purpose and fix what the new release finds in the same change.
+# It applies to work in this directory only, not to a project that depends on the crate.
+[toolchain]
+channel = "1.100.1"
+profile = "minimal"
+components = ["clippy", "rustfmt"]

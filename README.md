@@ -207,6 +207,32 @@ failed-handshake recovery, binding, notifications, rejected requests, answered a
 interrupted delivery and retry identity. The peer is a protocol fixture,
 not an AIDE workspace; this test does not establish hosted authentication or model execution.
 
+The native crate, with Rust through `rustup` and the same `npm ci`:
+
+```sh
+cd rust
+cargo test --locked
+cargo test --locked --no-default-features
+cargo clippy --locked --all-targets -- -D warnings
+cargo fmt --check
+```
+
+`rust/rust-toolchain.toml` names the Rust release these run with, here and in CI; `rustup` installs it on first use.
+`rust/tests/native_auth.rs` checks sign-in and the workspace lifecycle against a scripted platform API.
+`rust/tests/relay_peer.rs` starts the peer below with Node and drives the Rust client through it.
+
+## One relay peer and one contract for both clients
+
+`tests/system/relay-peer.mjs` is the scripted relay both SDKs' tests connect to. It validates every frame a client
+sends, and every frame it sends itself, against `contract/aide-1.0.0.asyncapi.json`, a copy of the
+[published AIDE contract](https://softmax.com/docs/static/aide/1.0.0/asyncapi.json). A request or an answer outside
+the contract fails the test of the client that sent it. The only frames it sends unvalidated are task and goal
+records carrying fields newer than the contract, which both clients must keep.
+
+AIDE 1.0.0 changes in place. `npm run check:contract` compares the copy with the published contract, and the
+`Published contract` workflow runs it daily. When it fails, run `npm run check:contract -- --update`, then
+`npm test` and the Rust tests: whatever no longer validates is what each client has to change.
+
 ## Task and goal records
 
 The relay validates work records against the canonical AIDE AsyncAPI before forwarding them. The SDK keeps all record fields in snapshots and upserts, including fields added after the SDK was built. Helpers such as `changedWork` interpret a relay notification and assume its record has passed that validation. Validate data from other sources, such as browser storage, at the host's input boundary.
