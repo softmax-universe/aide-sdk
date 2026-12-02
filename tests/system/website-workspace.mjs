@@ -24,6 +24,10 @@ const platform = createServer(async (req, res) => {
   const data = chunks.length ? JSON.parse(Buffer.concat(chunks)) : null
   requests.push([req.method, req.url, data])
   res.setHeader('content-type', 'application/json')
+  if (req.url === '/credentials/auth-codes/exchange' && data?.code === 'redirect-code') {
+    res.writeHead(307, { location: '/redirect-target' }).end()
+    return
+  }
   if (req.url === '/credentials/auth-codes/exchange' && data?.code === 'test-code') {
     res.end(JSON.stringify({ token: 'test-user-token' }))
     return
@@ -32,7 +36,7 @@ const platform = createServer(async (req, res) => {
     res.writeHead(401).end(JSON.stringify({ detail: 'Sign in.' }))
     return
   }
-  if (req.url === '/v2/hermes' && redirectWorkspace) res.writeHead(307, { location: '/redirect-target' }).end()
+  if (req.url === '/v2/hermes' && redirectWorkspace) res.writeHead(307, { location: '/redirect-target' }).end('{}')
   else if (req.url === '/v2/hermes') res.end(JSON.stringify(workspace))
   else if (req.url === '/players')
     res.end(
@@ -108,8 +112,12 @@ try {
     client.relayUrl(record.provisioning_id, website),
     api.replace('http:', 'ws:') + '/v2/workspaces/' + record.provisioning_id + '/aide/1.0.0/frontend'
   )
+  callback.searchParams.set('code', 'redirect-code')
+  const refused = await auth.handle(new Request(callback, { headers: { cookie: stateCookie } }))
+  assert.equal(refused.status, 502)
+  assert.equal(refused.headers.get('set-cookie'), null)
   redirectWorkspace = true
-  await assert.rejects(client.current())
+  await assert.rejects(client.current(), { kind: 'workspace_request_failed', status: 307 })
   assert(!requests.some(([, path]) => path === '/redirect-target'))
   const malformed = await auth.handle(new Request(website + '/softmax-cogent/sign-in?return=%2F%2F%5B'))
   assert.equal(malformed.status, 302)

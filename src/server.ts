@@ -155,7 +155,7 @@ export function createAideWebsiteAuth(options: AideWebsiteAuthOptions) {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ code }),
-      redirect: 'error',
+      redirect: 'manual',
     })
 
     if (!exchanged.ok) return new Response('Softmax refused the sign-in. Please try again.', { status: 502 })
@@ -210,7 +210,7 @@ export function createAideWebsiteAuth(options: AideWebsiteAuthOptions) {
           const outgoing = new Request(input, init)
           if (new URL(outgoing.url).origin !== api.origin) throw new Error('Unexpected Softmax API origin.')
           outgoing.headers.set('authorization', 'Bearer ' + credential)
-          return fetch(outgoing, { redirect: 'error' })
+          return fetch(outgoing, { redirect: 'manual' })
         },
       })
       return { kind: 'signed-in', client }
