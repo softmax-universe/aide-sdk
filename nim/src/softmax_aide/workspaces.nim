@@ -4,7 +4,11 @@
 
 import std/[json, options, os, strutils]
 
-const DefaultServer* = "https://softmax.com/api"
+const
+  DefaultServer* = "https://softmax.com/api"
+  # The API's own host, which the `softmax` command also knows. It serves the
+  # same routes as the server above without the `/observatory` prefix.
+  DefaultApiHost* = "https://softmax-api.softmax.com"
 
 type
   SignedOutError* = object of CatchableError
@@ -96,3 +100,15 @@ proc resumeUrl*(server: string, workspace: Workspace): string =
     "/hermes/lifecycle"
 
 const ResumeBody* = """{"desired_state":"running"}"""
+
+proc socketUrl*(server, workspaceId: string): string =
+  ## Where a frontend's socket to the workspace's relay opens. softmax.com
+  ## forwards a WebSocket upgrade only when it carries a header or a session
+  ## cookie, and this client's carries neither: its credential is the first
+  ## frame. So for the default server the socket opens on the API's own host.
+  let api =
+    if server == DefaultServer: DefaultApiHost
+    else: server & "/observatory"
+  # http becomes ws and https becomes wss.
+  "ws" & api[4 .. ^1] & "/v2/workspaces/" & segment(workspaceId) &
+    "/aide/1.0.0/frontend"

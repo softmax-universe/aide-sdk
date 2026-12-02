@@ -110,6 +110,14 @@ block readingAWorkspace:
   doAssert not workspaceOf(200, record("ready")).get.stopped
   doAssert resumeUrl("https://softmax.example/api", found) ==
     "https://softmax.example/api/observatory/v2/cogents/ply_1/hermes/lifecycle"
+  # The socket opens on the API's own host for Softmax itself, because
+  # softmax.com forwards only an upgrade that carries a credential.
+  doAssert socketUrl(DefaultServer, found.id) ==
+    "wss://softmax-api.softmax.com/v2/workspaces/" & found.id &
+      "/aide/1.0.0/frontend"
+  doAssert socketUrl("http://127.0.0.1:8787/api", found.id) ==
+    "ws://127.0.0.1:8787/api/observatory/v2/workspaces/" & found.id &
+      "/aide/1.0.0/frontend"
   for status in [401, 403]:
     doAssertRaises(SignedOutError):
       discard workspaceOf(status, "{}")

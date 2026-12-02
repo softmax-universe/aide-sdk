@@ -104,7 +104,10 @@ became of the first.
 Build with `-d:ssl`. The socket offers the `aide.1.0.0` subprotocol, as every AIDE client does, which windy
 supports on each of its platforms since [treeform/windy#221](https://github.com/treeform/windy/pull/221). It sends
 no request header, because a browser could not: the client says who it is in the socket's first frame,
-`{"auth": {"token": "..."}}`, and the relay binds the connection after it. A link does not ping: like
+`{"auth": {"token": "..."}}`, and the relay binds the connection after it. For Softmax itself the socket opens on
+the API's own host, `softmax-api.softmax.com`, because softmax.com forwards a WebSocket upgrade only when it carries
+a header or a session cookie; the workspace lookup still goes through the server `softmax login` names. A link does
+not ping: like
 the TypeScript client, it learns of a lost connection when the socket closes or a call times out. Files in `nim/` are
 under the [MIT License](LICENSE).
 

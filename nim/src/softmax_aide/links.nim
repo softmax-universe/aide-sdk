@@ -166,9 +166,7 @@ proc connect(link: AideLink) =
   link.status = "Connecting to your cogent..."
   var url: string
   try:
-    # http becomes ws and https becomes wss.
-    url = "ws" & link.server[4 .. ^1] & "/observatory/v2/workspaces/" &
-      segment(link.workspaceId) & "/aide/1.0.0/frontend"
+    url = socketUrl(link.server, link.workspaceId)
   except WorkspaceError as error:
     link.drop(error.msg)
     return
