@@ -22,10 +22,8 @@ permissions:
 env:
   NIM_VERSION: '2.2.10'
   NIM_SHA256: 0a3a38752e97e9d44aa479b3a7b37336dfe0176daf22ee5b5218ad0991ecd211
-  # windy with subprotocols, request headers and host-checked TLS: the head of
-  # https://github.com/treeform/windy/pull/220. Name a windy commit here once that is merged.
-  WINDY_REPOSITORY: https://github.com/djbhindi/windy
-  WINDY_COMMIT: 0d205fce7b123803ace5afee39f7f3cc3b7fb843
+  # The windy the client is tested with: a commit of windy's own repository, as Polyworld pins it.
+  WINDY_COMMIT: fcaba3a3989cf1e899d98341edaf2e803313084c
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -56,7 +54,7 @@ jobs:
         working-directory: ${{ runner.temp }}
         run: |
           git init -q windy
-          git -C windy fetch -q --depth 1 "$WINDY_REPOSITORY" "$WINDY_COMMIT"
+          git -C windy fetch -q --depth 1 https://github.com/treeform/windy "$WINDY_COMMIT"
           git -C windy checkout -q FETCH_HEAD
           nimble install -y opengl pixie urlly ws
           echo "WINDY=$PWD/windy/src" >> "$GITHUB_ENV"

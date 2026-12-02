@@ -7,14 +7,15 @@
 ## connection missed, so read state again on each `AideBound`.
 ##
 ## The network is windy's: its WebSocket and HTTP requests, the same ones a
-## game already uses. This module is only the protocol.
+## game already uses, on every platform windy runs on. This module is only
+## the protocol. The socket is a plain one: it offers no subprotocol and
+## sends no request header, and says who it is in its first frame.
 
 import std/[json, monotimes, options, strutils, sysrand, tables]
 import windy
 import workspaces
 
 const
-  Subprotocol = "aide.1.0.0"
   # The relay expires a request after 30 seconds; a little longer here so
   # its own answer wins when both would fire.
   CallTimeout = 35.0
@@ -170,11 +171,14 @@ proc connect(link: AideLink) =
   except WorkspaceError as error:
     link.drop(error.msg)
     return
-  let socket = openWebSocket(url, protocols = @[Subprotocol],
-    headers = @[HttpHeader(key: "Authorization",
-      value: "Bearer " & link.token)])
+  let socket = openWebSocket(url)
   link.socket = socket
   link.connected = true
+  socket.onOpen = proc() =
+    # A plain WebSocket carries no credential, so the first frame is one.
+    # The relay binds the connection once it knows whose it is.
+    if current:
+      socket.send($(%*{"auth": {"token": link.token}}))
   socket.onMessage = proc(text: string, kind: WebSocketMessageKind) =
     if not current:
       return
@@ -361,6 +365,14 @@ proc refuse*(link: AideLink, id, kind, message: string) =
   if link.bound:
     link.socket.send($(%*{"jsonrpc": "2.0", "id": id, "error": {
       "code": -32000, "message": message, "data": {"code": kind}}}))
+
+proc reject*(link: AideLink, id, message: string) =
+  ## Answers an `AideRequest` whose params this frontend cannot use, such as
+  ## a policy that does not compile, with why. The contract's refusal kinds
+  ## say that a request is not taken; this says that this one is wrong.
+  if link.bound:
+    link.socket.send($(%*{"jsonrpc": "2.0", "id": id, "error": {
+      "code": -32602, "message": message}}))
 
 proc sessionOpen*(link: AideLink, openId: string, scope: AideScope,
     clientId, clientKind: string): string =

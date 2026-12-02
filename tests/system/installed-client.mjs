@@ -95,7 +95,11 @@ void message; void invalid; void connection; void createSocket; void answers
   assert.deepEqual(question, { params: { prompt: 'Which league?', scope }, id: asks.question.id })
   await asks.question.answered.promise
   await asks.policy.answered.promise
-  assert.deepEqual(state.policyRefusal, { code: -32000, message: 'Declined', data: { code: 'forbidden' } })
+  await asks.policyList.answered.promise
+  assert.deepEqual(state.policyAnswers['policy.create'].error, { code: -32000, message: 'Declined', data: { code: 'forbidden' } })
+  // This test gives the client no handler for the other two, so it refuses them itself.
+  assert.equal(state.policyAnswers['policy.update'].error.data.code, 'unsupported')
+  assert.equal(state.policyAnswers['policy.list'].error.data.code, 'unsupported')
   assert.deepEqual(
     await link.call('clarification.response', { request_id: question.id, answer: 'The autumn league.', scope }),
     { applied: true })
