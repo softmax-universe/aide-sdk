@@ -8,14 +8,15 @@
 ##
 ## The network is windy's: its WebSocket and HTTP requests, the same ones a
 ## game already uses, on every platform windy runs on. This module is only
-## the protocol. The socket is a plain one: it offers no subprotocol and
-## sends no request header, and says who it is in its first frame.
+## the protocol. The socket offers the AIDE subprotocol and sends no request
+## header, which no browser could: it says who it is in its first frame.
 
 import std/[json, monotimes, options, strutils, sysrand, tables]
 import windy
 import workspaces
 
 const
+  Subprotocol = "aide.1.0.0"
   # The relay expires a request after 30 seconds; a little longer here so
   # its own answer wins when both would fire.
   CallTimeout = 35.0
@@ -171,12 +172,12 @@ proc connect(link: AideLink) =
   except WorkspaceError as error:
     link.drop(error.msg)
     return
-  let socket = openWebSocket(url)
+  let socket = openWebSocket(url, protocols = [Subprotocol])
   link.socket = socket
   link.connected = true
   socket.onOpen = proc() =
-    # A plain WebSocket carries no credential, so the first frame is one.
-    # The relay binds the connection once it knows whose it is.
+    # The socket sends no request header, so its first frame is the
+    # credential. The relay binds the connection once it knows whose it is.
     if current:
       socket.send($(%*{"auth": {"token": link.token}}))
   socket.onMessage = proc(text: string, kind: WebSocketMessageKind) =

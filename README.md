@@ -101,16 +101,16 @@ It does not create a workspace for an account without one. A call returns its re
 `AideRefusal` arrives under that id. Pass the same id again after a `closed` or `timeout` refusal to learn what
 became of the first.
 
-Build with `-d:ssl`. The socket is a plain WebSocket, which is all windy offers on every platform it runs on,
-browsers included: it offers no subprotocol and sends no request header. The client says who it is in the socket's
-first frame, `{"auth": {"token": "..."}}`, and the relay binds the connection after it. A link does not ping: like
+Build with `-d:ssl`. The socket offers the `aide.1.0.0` subprotocol, as every AIDE client does, which windy
+supports on each of its platforms from [treeform/windy#221](https://github.com/treeform/windy/pull/221) on. It sends
+no request header, because a browser could not: the client says who it is in the socket's first frame,
+`{"auth": {"token": "..."}}`, and the relay binds the connection after it. A link does not ping: like
 the TypeScript client, it learns of a lost connection when the socket closes or a call times out. Files in `nim/` are
 under the [MIT License](LICENSE).
 
-windy's native TLS verifies a certificate's chain but not that it belongs to the host asked for
-([treeform/windy#220](https://github.com/treeform/windy/pull/220) fixes that). Until a windy with that fix is in
-use, the credential is exposed to anyone who can both intercept the connection and present a certificate a public
-authority issued them for another name.
+windy's native TLS verifies a certificate's chain but not that it belongs to the host asked for. Until windy
+checks that, the credential is exposed to anyone who can both intercept the connection and present a certificate a
+public authority issued them for another name.
 
 ## Runtimes
 
