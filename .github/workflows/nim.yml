@@ -22,10 +22,6 @@ permissions:
 env:
   NIM_VERSION: '2.2.10'
   NIM_SHA256: 0a3a38752e97e9d44aa479b3a7b37336dfe0176daf22ee5b5218ad0991ecd211
-  # The windy the client is tested with, from windy's own repository: the head of
-  # https://github.com/treeform/windy/pull/221, which adds WebSocket subprotocols. Name a commit of windy's
-  # master here once that is merged.
-  WINDY_COMMIT: d5044086c790066c6edde71f1502f1e113b25a34
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -55,9 +51,10 @@ jobs:
       - name: Fetch windy and the packages it needs
         working-directory: ${{ runner.temp }}
         run: |
-          git init -q windy
-          git -C windy fetch -q --depth 1 https://github.com/treeform/windy "$WINDY_COMMIT"
-          git -C windy checkout -q FETCH_HEAD
+          # windy's master, not a pinned commit: this client uses two of its calls, and the daily run of
+          # this workflow is how a windy change that breaks either is noticed.
+          git clone -q --depth 1 https://github.com/treeform/windy
+          git -C windy log -1 --format='windy %H %cs'
           nimble install -y opengl pixie urlly ws
           echo "WINDY=$PWD/windy/src" >> "$GITHUB_ENV"
       - run: nim check --hints:off -d:ssl --path:"$WINDY" src/softmax_aide.nim

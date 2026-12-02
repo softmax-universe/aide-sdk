@@ -7,5 +7,5 @@ srcDir = "src"
 
 requires "nim >= 2.2.0"
 # The network is windy's: HTTP requests, and a WebSocket that offers a
-# subprotocol, which windy has from https://github.com/treeform/windy/pull/221.
+# subprotocol (https://github.com/treeform/windy/pull/221).
 requires "windy"
