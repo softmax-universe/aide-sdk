@@ -8,7 +8,7 @@
  * This repository keeps no copy of the contract, so there is nothing to drift: the peer fetches it when it starts.
  * AIDE_CONTRACT names a file to read instead, for work alongside a contract that is not published yet.
  *
- * A client may offer the `aide.1.0.0` subprotocol or none. It proves who it is in one of two ways, as on the
+ * A client offers the `aide.1.0.0` subprotocol. It proves who it is in one of two ways, as on the
  * platform: with an `Authorization` header on the upgrade, or, having sent none, with a first frame
  * `{"auth": {"token": "..."}}`, after which the relay binds it. RELAY_PEER_REQUIRES_AUTH=1 makes a connection
  * without the header wait for that frame, for a client that can send no header; otherwise such a connection is
@@ -93,7 +93,7 @@ export async function startRelayPeer() {
     requests: [],
     /** The `surface.event` frames of the starting workspace: the refused one and its repeat. */
     wakeAttempts: [],
-    /** What each bound connection asked for: `{ path, subprotocol, authorization, credential, testClient }`. */
+    /** What each bound connection asked for: `{ path, authorization, credential, testClient }`. */
     connections: [],
     announcedAt: undefined, answeredAt: undefined,
     /** The client's answer to each policy request, by method: `{ result }` or `{ error }`. */
@@ -110,8 +110,7 @@ export async function startRelayPeer() {
   })
 
   server.on('connection', (socket, request) => {
-    const subprotocol = request.headers['sec-websocket-protocol'] ?? null
-    assert(subprotocol === null || subprotocol === 'aide.1.0.0', `The client offered the subprotocol ${subprotocol}`)
+    assert.equal(request.headers['sec-websocket-protocol'], 'aide.1.0.0', 'The client must offer the AIDE subprotocol')
     const header = request.headers.authorization ?? null
     if (header === null && process.env.RELAY_PEER_REQUIRES_AUTH === '1') {
       socket.once('message', bytes => {
@@ -129,7 +128,7 @@ export async function startRelayPeer() {
     function bind(authorization, credential) {
       state.bindings++
       state.connections.push({
-        path: request.url, subprotocol, authorization,
+        path: request.url, authorization,
         /** How the credential arrived: `header`, `message`, or null for none. */
         credential,
         testClient: request.headers['x-aide-test-client'] ?? null,

@@ -362,6 +362,5 @@ async fn the_client_keeps_the_contract_with_the_scripted_relay() {
         );
         assert_eq!(connection["authorization"], format!("Bearer {TOKEN}"));
         assert_eq!(connection["credential"], "header");
-        assert_eq!(connection["subprotocol"], "aide.1.0.0");
     }
 }

@@ -203,5 +203,4 @@ for connection in report["connections"]:
     "/api/observatory/v2/workspaces/" & Workspace & "/aide/1.0.0/frontend"
   doAssert connection["authorization"].getStr == "Bearer " & Token
   doAssert connection["credential"].getStr == "message"
-  doAssert connection["subprotocol"].kind == JNull, "a plain WebSocket"
 echo "PASS relay peer: bind, refused handshake, lost answer, requests of the frontend, starting workspace, every helper"

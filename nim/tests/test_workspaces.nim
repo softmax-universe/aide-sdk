@@ -142,9 +142,10 @@ block aLinkFindsAndWakesTheWorkspaceItself:
   doAssert platform.seen[0].authorization == "Bearer " & Token
   doAssert platform.seen[1].authorization == "Bearer " & Token
   doAssert platform.seen[1].body == $(%*{"desired_state": "running"})
-  # The socket is a plain one: the credential follows in its first frame.
+  # The upgrade names the protocol and carries no credential: that follows
+  # in the socket's first frame.
   doAssert platform.seen[2].authorization == ""
-  doAssert platform.seen[2].protocol == ""
+  doAssert platform.seen[2].protocol == "aide.1.0.0"
   link.settle(proc(): bool = not link.status.startsWith("Connecting"))
   doAssert not link.bound and not link.signedOut
   link.close()
