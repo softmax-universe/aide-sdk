@@ -22,10 +22,9 @@ permissions:
 env:
   NIM_VERSION: '2.2.10'
   NIM_SHA256: 0a3a38752e97e9d44aa479b3a7b37336dfe0176daf22ee5b5218ad0991ecd211
-  # The windy the client is tested with, from windy's own repository: the head of
-  # https://github.com/treeform/windy/pull/221, which adds WebSocket subprotocols. Name a commit of windy's
-  # master here once that is merged.
-  WINDY_COMMIT: d5044086c790066c6edde71f1502f1e113b25a34
+  # The windy the client is tested with: a commit of windy's master that has WebSocket subprotocols
+  # (https://github.com/treeform/windy/pull/221).
+  WINDY_COMMIT: 87232f392ae3a809b2a518fbf5e55e276781aa15
 jobs:
   test:
     runs-on: ubuntu-latest
