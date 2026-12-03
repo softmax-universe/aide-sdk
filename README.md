@@ -268,13 +268,27 @@ cd nim
 nim r --path:src --path:../../windy/src tests/test_workspaces.nim
 nim r --path:src --path:../../windy/src tests/test_relay_peer.nim
 ```
+The Qt client, for C++ programs with a Qt event loop, with Qt 6 (or 5.15) and its WebSockets module, CMake, and
+the same `npm ci`:
+
+```sh
+cmake -S qt -B qt/build
+cmake --build qt/build
+ctest --test-dir qt/build --output-on-failure
+```
+
+A host adds it with `add_subdirectory(aide-sdk/qt)` and links `softmax_aide`. Like the Nim client it is only the
+protocol: the network is Qt's (`QWebSocket`, `QNetworkAccessManager`), and it does no sign-in. It uses the
+credential `softmax login` saved, finds the account's workspace, wakes it when stopped, and reports through
+signals (`bound`, `lost`, `answered`, `refused`, `notified`, `requested`).
+
 `rust/tests/native_auth.rs` checks sign-in and the workspace lifecycle against a scripted platform API.
 `rust/tests/relay_peer.rs` starts the peer below with Node and drives the Rust client through it, and
-`nim/tests/test_relay_peer.nim` does the same for the Nim client.
+`nim/tests/test_relay_peer.nim` does the same for the Nim client, and `qt/tests/test_relay_peer.cpp` for the Qt client.
 
 ## One relay peer for every client, held to the published contract
 
-`tests/system/relay-peer.mjs` is the scripted relay all three clients' tests connect to. It validates every frame a client
+`tests/system/relay-peer.mjs` is the scripted relay every client's tests connect to. It validates every frame a client
 sends, and every frame it sends itself, against the
 [published AIDE contract](https://softmax.com/docs/static/aide/1.0.0/asyncapi.json). A request or an answer outside
 the contract fails the test of the client that sent it. The only frames it sends unvalidated are task and goal
