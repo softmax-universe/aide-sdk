@@ -4,3 +4,4 @@ dist/
 .artifacts/
 
 rust/target/
+qt/build/
