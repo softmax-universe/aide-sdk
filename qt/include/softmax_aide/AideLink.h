@@ -86,8 +86,11 @@ public:
 	// because the relay would close the connection on it.
 	QString call(const QString& name, const QJsonObject& params, Answer answer = {}, const QString& id = {});
 
-	// Answers a `requested`.
-	void reply(const QString& id, const QJsonObject& answer);
+	// Answers a `requested`. An answer over the relay's message limit, such as
+	// a `surface.pull` reading that grew too large, is not sent: the relay
+	// would close the connection on it. The request is refused as `too_large`
+	// instead, and this returns false.
+	bool reply(const QString& id, const QJsonObject& answer);
 	// Refuses a `requested`: `unsupported` for one this frontend does not
 	// take, `forbidden` when the user declines, and so on.
 	void refuse(const QString& id, const QString& kind, const QString& message);
@@ -137,7 +140,9 @@ signals:
 	void refused(const QString& id, const QString& name, const softmax::aide::AideError& error);
 	// Something the workspace says unasked.
 	void notified(const QString& name, const QJsonObject& params);
-	// Something the workspace asks: `reply`, `refuse` or `reject`.
+	// Something the workspace asks: `reply`, `refuse` or `reject`. A
+	// `surface.act` asks the frontend to change something of its own, and a
+	// `surface.pull` asks for a reading of its state, which is the reply.
 	void requested(const QString& id, const QString& name, const QJsonObject& params);
 
 private:

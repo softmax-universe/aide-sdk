@@ -106,13 +106,18 @@ int main(int argc, char** argv)
 	// credential from its first frame, as the platform does.
 	QProcessEnvironment environment = QProcessEnvironment::systemEnvironment();
 	environment.insert("RELAY_PEER_REQUIRES_AUTH", "1");
+	// This test answers pulls, so the relay asks them.
+	environment.insert("RELAY_PEER_PULLS", "1");
 	QProcess process;
 	peer = &process;
 	process.setProcessEnvironment(environment);
 	process.setProcessChannelMode(QProcess::MergedChannels);
 	process.start("node", {root.filePath("tests/system/relay-peer.mjs")});
 	CHECK(process.waitForStarted());
-	const int port = line().value("port").toInt();
+	const QJsonObject started = line();
+	const int port = started.value("port").toInt();
+	// The peer asks pulls once the contract it fetched defines them.
+	const bool pulls = started.value("pulls").toBool();
 	const AideScope scope{"example-coworld", "example-league"};
 
 	// The relay refuses the first handshake. The link tries again by itself.
@@ -166,6 +171,21 @@ int main(int argc, char** argv)
 	const Event listing = expect(Request, "policy.list");
 	CHECK(listing.data.toObject() == QJsonObject({{"scope", scope.toJson()}}));
 	link->reply(listing.id, json(R"({"items":[]})"));
+	// A pull asks for a reading of this frontend's own state, and the reading
+	// is the reply. One that is over the relay's message limit is refused as
+	// too large, and the connection stays: the relay would close it on the frame.
+	const QJsonObject rows = json(R"({"sensor":"panel","value":{"rows":["team-7","team-2","team-9"]}})");
+	if (pulls)
+	{
+		const Event pull = expect(Request, "surface.pull");
+		CHECK(pull.data.toObject() == QJsonObject({{"scope", scope.toJson()},
+			{"data", json(R"({"sensor":"panel","args":{"rows":[1,3]}})")}}));
+		CHECK(link->reply(pull.id, {{"data", rows}}));
+		const Event pullAll = expect(Request, "surface.pull");
+		CHECK(pullAll.data.toObject().value("data").toObject() == json(R"({"sensor":"panel","args":{}})"));
+		CHECK(!link->reply(pullAll.id, {{"data", QJsonObject{{"sensor", "panel"},
+			{"value", QString(1024 * 1024, QLatin1Char('x'))}}}}));
+	}
 
 	// The same id again recovers the receipt of the send whose answer was lost.
 	link->chatSend(Session, "Hello", {}, {}, sendId);
@@ -249,8 +269,17 @@ int main(int argc, char** argv)
 	const QJsonArray requests = report.value("requests").toArray();
 	CHECK(requests.size() == 2 && requests.at(0) == requests.at(1)); // The repeat is the same request.
 	CHECK(report.value("wakeAttempts").toArray().at(0) == report.value("wakeAttempts").toArray().at(1));
-	CHECK(report.value("answered").toObject()
-		== json(R"({"snapshot":true,"question":true,"policy":true,"policyUpdate":true,"policyList":true})"));
+	QJsonObject asked = json(R"({"snapshot":true,"question":true,"policy":true,"policyUpdate":true,"policyList":true})");
+	if (pulls)
+	{
+		asked.insert("pull", true);
+		asked.insert("pullAll", true);
+		const QJsonObject pullAnswers = report.value("pullAnswers").toObject();
+		CHECK(pullAnswers.value("pull").toObject() == QJsonObject({{"result", QJsonObject{{"data", rows}}}}));
+		const QJsonObject tooLarge = pullAnswers.value("pullAll").toObject().value("error").toObject();
+		CHECK(tooLarge.value("code").toInt() == -32000 && tooLarge.value("data").toObject() == json(R"({"code":"too_large"})"));
+	}
+	CHECK(report.value("answered").toObject() == asked);
 	CHECK(report.value("policyAnswers").toObject() == json(R"({
 		"policy.create": {"error": {"code": -32000, "message": "Declined", "data": {"code": "forbidden"}}},
 		"policy.update": {"error": {"code": -32602, "message": "line 1: PASS is not a statement"}},
@@ -262,6 +291,12 @@ int main(int argc, char** argv)
 		CHECK(connection.toObject().value("authorization").toString() == "Bearer " + Token);
 		CHECK(connection.toObject().value("credential").toString() == "message");
 	}
-	std::puts("PASS relay peer: bind, refused handshake, lost answer, requests of the frontend, starting workspace, every helper");
+	if (!pulls)
+	{
+		std::puts("NOT COVERED: the AIDE contract the relay fetched has no surface.pull, so no pull was asked. "
+			"Name one that has it with AIDE_CONTRACT.");
+	}
+	std::printf("PASS relay peer: bind, refused handshake, lost answer, requests of the frontend, %sstarting workspace, every helper\n",
+		pulls ? "pulls, " : "");
 	return 0;
 }
