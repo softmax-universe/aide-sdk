@@ -299,6 +299,11 @@ when it starts, so these tests need the network. AIDE 1.0.0 changes in place, an
 a published change that either client no longer meets fails that client's tests without waiting for a pull request.
 When developing alongside an unpublished contract update, set `AIDE_CONTRACT=/path/to/asyncapi.json`.
 
+The peer asks `surface.pull` only when `RELAY_PEER_PULLS=1`, which a client's test sets when the client answers
+pulls: a reading of rows 1 to 3 of a sensor, and one of all of it, which is over the message limit and must come
+back as `too_large`. The Qt client's test sets it. A contract that does not define `surface.pull` has no pull to
+ask, so against one the peer asks none and the test prints `NOT COVERED` in place of failing.
+
 ## Task and goal records
 
 The relay validates work records against the canonical AIDE AsyncAPI before forwarding them. The SDK keeps all record fields in snapshots and upserts, including fields added after the SDK was built. Helpers such as `changedWork` interpret a relay notification and assume its record has passed that validation. Validate data from other sources, such as browser storage, at the host's input boundary.

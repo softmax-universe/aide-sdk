@@ -417,9 +417,19 @@ QString AideLink::call(const QString& name, const QJsonObject& params, Answer an
 	return requestId;
 }
 
-void AideLink::reply(const QString& id, const QJsonObject& answer)
+bool AideLink::reply(const QString& id, const QJsonObject& answer)
 {
-	if (m_bound) { send({{"jsonrpc", "2.0"}, {"id", id}, {"result", answer}}); }
+	if (!m_bound || !m_socket) { return false; }
+	const QJsonObject frame{{"jsonrpc", "2.0"}, {"id", id}, {"result", answer}};
+	const QByteArray text = QJsonDocument(frame).toJson(QJsonDocument::Compact);
+	if (text.size() > m_maxMessageBytes)
+	{
+		refuse(id, QStringLiteral("too_large"), QStringLiteral("The answer is %1 bytes, and one message is at most %2.")
+			.arg(text.size()).arg(m_maxMessageBytes));
+		return false;
+	}
+	m_socket->sendTextMessage(QString::fromUtf8(text));
+	return true;
 }
 
 void AideLink::refuse(const QString& id, const QString& kind, const QString& message)

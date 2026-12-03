@@ -22,6 +22,10 @@
  *  - the second binding asks `clarification.request` (to be taken, then answered with `clarification.response`) and
  *    `policy.create`, `policy.update` and `policy.list` for a policy named `collector`. A client may hold
  *    policies or refuse them: the report carries each answer for the client's test to judge;
+ *  - with RELAY_PEER_PULLS=1, for a client whose test answers pulls, the second binding then asks `surface.pull`
+ *    twice: for rows 1 to 3 of the sensor `panel`, and for all of it, which is more than a message holds. The
+ *    report carries both answers as `pullAnswers`. A contract that does not define `surface.pull` yet has none
+ *    to ask: the peer's first line says `pulls: false` then, and the client's test says so in its output;
  *  - the first `surface.event` that is not a client guide is refused as `starting`, the backend goes away and comes
  *    back 250 ms later, and the request sent again is answered;
  *  - `state.list` of tasks or goals returns a record with fields newer than the contract, then pushes its upsert;
@@ -87,6 +91,13 @@ export async function startRelayPeer() {
     policyUpdate: { id: crypto.randomUUID(), method: 'policy.update', answered: Promise.withResolvers(), done: false },
     policyList: { id: crypto.randomUUID(), method: 'policy.list', answered: Promise.withResolvers(), done: false },
   }
+  // Asked only of a client whose test says it answers pulls, so the other clients' scripts stay as they were.
+  // The peer asks only what the contract it fetched defines, so it asks no pull of a contract without one.
+  const pulls = process.env.RELAY_PEER_PULLS === '1' && Boolean(ajv.getSchema('aide#/components/schemas/surface_pullMessage'))
+  if (pulls) {
+    asks.pull = { id: crypto.randomUUID(), method: 'surface.pull', answered: Promise.withResolvers(), done: false }
+    asks.pullAll = { id: crypto.randomUUID(), method: 'surface.pull', answered: Promise.withResolvers(), done: false }
+  }
   const state = {
     handshakes: 0, bindings: 0, effects: 0,
     /** Every `chat.send` frame, in arrival order. */
@@ -98,6 +109,8 @@ export async function startRelayPeer() {
     announcedAt: undefined, answeredAt: undefined,
     /** The client's answer to each policy request, by method: `{ result }` or `{ error }`. */
     policyAnswers: {},
+    /** The client's answer to each pull, by its name in `asks`: `{ result }` or `{ error }`. */
+    pullAnswers: {},
   }
   const receipts = new Map()
   /** The session's message records, once the send is acknowledged. */
@@ -154,6 +167,10 @@ export async function startRelayPeer() {
         ask(asks.policy, { name: 'collector', scope, blob: { kind: 'text', text: 'pass' } })
         ask(asks.policyUpdate, { name: 'collector', scope, blob: { kind: 'text', text: 'pass again' } })
         ask(asks.policyList, { scope })
+        if (pulls) {
+          ask(asks.pull, { scope, data: { sensor: 'panel', args: { rows: [1, 3] } } })
+          ask(asks.pullAll, { scope, data: { sensor: 'panel', args: {} } })
+        }
       }
 
       socket.on('message', bytes => {
@@ -166,6 +183,10 @@ export async function startRelayPeer() {
           if (asked === asks.question) assert.deepEqual(frame.result, { accepted: true })
           if (asked.method.startsWith('policy.'))
             state.policyAnswers[asked.method] = 'error' in frame ? { error: frame.error } : { result: frame.result }
+          if (asked.method === 'surface.pull') {
+            const name = Object.keys(asks).find(key => asks[key] === asked)
+            state.pullAnswers[name] = 'error' in frame ? { error: frame.error } : { result: frame.result }
+          }
           asked.done = true
           asked.answered.resolve()
           return
@@ -255,11 +276,14 @@ export async function startRelayPeer() {
 
   return {
     port: server.address().port,
+    /** True when the peer asks pulls: RELAY_PEER_PULLS=1 and a contract that defines `surface.pull`. */
+    pulls,
     sessionId, scope, task, goal, state, asks,
     report: () => ({
       handshakes: state.handshakes, bindings: state.bindings, effects: state.effects,
       requests: state.requests, wakeAttempts: state.wakeAttempts, connections: state.connections,
       policyAnswers: state.policyAnswers,
+      ...(pulls && { pullAnswers: state.pullAnswers }),
       answered: Object.fromEntries(Object.entries(asks).map(([name, { done }]) => [name, done])),
     }),
     async close() {
@@ -271,7 +295,7 @@ export async function startRelayPeer() {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const peer = await startRelayPeer()
-  console.log(JSON.stringify({ port: peer.port }))
+  console.log(JSON.stringify({ port: peer.port, ...(process.env.RELAY_PEER_PULLS === '1' && { pulls: peer.pulls }) }))
   process.stdin.resume()
   await once(process.stdin, 'end')
   console.log(JSON.stringify(peer.report()))
