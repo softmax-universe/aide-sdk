@@ -133,7 +133,7 @@ void readingAWorkspace()
 	CHECK(socketUrl("http://127.0.0.1:8787/api", WorkspaceId).toString()
 		== "ws://127.0.0.1:8787/api/observatory/v2/workspaces/" + WorkspaceId + "/aide/2/frontend");
 	// A stand-in relay serves the path under its own address, whatever the server is.
-	for (const QString relay : {QStringLiteral("http://127.0.0.1:9000"), QStringLiteral("ws://127.0.0.1:9000/")})
+	for (const QString& relay : {QStringLiteral("http://127.0.0.1:9000"), QStringLiteral("ws://127.0.0.1:9000/")})
 	{
 		CHECK(socketUrl(DefaultServer, WorkspaceId, relay).toString()
 			== "ws://127.0.0.1:9000/v2/workspaces/" + WorkspaceId + "/aide/2/frontend");
