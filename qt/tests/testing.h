@@ -1,4 +1,4 @@
-// What both tests share: a check that says where it failed, and a wait that
+// What the tests share: a check that says where it failed, and a wait that
 // runs the event loop.
 
 #pragma once

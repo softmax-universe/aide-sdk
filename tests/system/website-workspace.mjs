@@ -110,14 +110,14 @@ try {
   assert.deepEqual(requests.at(-1), ['GET', '/v2/hermes', null])
   assert.equal(
     client.relayUrl(record.provisioning_id, website),
-    api.replace('http:', 'ws:') + '/v2/workspaces/' + record.provisioning_id + '/aide/1.0.0/frontend'
+    api.replace('http:', 'ws:') + '/v2/workspaces/' + record.provisioning_id + '/aide/2/frontend'
   )
   callback.searchParams.set('code', 'redirect-code')
   const refused = await auth.handle(new Request(callback, { headers: { cookie: stateCookie } }))
   assert.equal(refused.status, 502)
   assert.equal(refused.headers.get('set-cookie'), null)
   redirectWorkspace = true
-  await assert.rejects(client.current(), { kind: 'workspace_request_failed', status: 307 })
+  await assert.rejects(client.current(), (error) => error.kind === 'workspace_request_failed' && error.data.status === 307)
   assert(!requests.some(([, path]) => path === '/redirect-target'))
   const malformed = await auth.handle(new Request(website + '/softmax-cogent/sign-in?return=%2F%2F%5B'))
   assert.equal(malformed.status, 302)

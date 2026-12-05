@@ -1,4 +1,5 @@
-//! Browser-assisted native sign-in, workspace lifecycle, and the AIDE frontend relay.
+//! The native client of AIDE 2 ([`aide`]), with browser-assisted sign-in and
+//! the workspace lifecycle beside it.
 
 pub mod aide;
 #[cfg(feature = "native-auth")]
@@ -7,7 +8,8 @@ pub mod sign_in;
 pub mod workspace;
 
 /// Where Softmax lives. Both can be pointed elsewhere for a local stack with
-/// `SOFTMAX_SITE` and `SOFTMAX_API`.
+/// `SOFTMAX_SITE` and `SOFTMAX_API`, or by building one. [`aide::connect`]
+/// uses only `api`: the socket is opened under it.
 #[derive(Clone, Debug)]
 pub struct Endpoints {
     /// The website, which hosts the sign-in page.
