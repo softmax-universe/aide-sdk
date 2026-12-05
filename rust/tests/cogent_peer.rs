@@ -318,7 +318,7 @@ async fn the_test_app_passes_the_peers_default_script() {
         .collect();
     assert!(failed.is_empty(), "these steps failed: {failed:#?}");
     assert_eq!(report["ok"], true);
-    assert_eq!(report["steps"].as_array().unwrap().len(), 28);
+    assert_eq!(report["steps"].as_array().unwrap().len(), 29);
     assert_eq!(report["refusedHandshakes"], 1);
 
     // The app's chat is the cogent's thread.

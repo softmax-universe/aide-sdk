@@ -28,7 +28,8 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// A `hello` is sent again this many times when no answer comes.
 const HELLO_ATTEMPTS: u32 = 6;
 /// A starting workspace is sent `hello` again at most this many times, and
-/// for at most this long in all. Presence turning true starts both over.
+/// for at most this long in all. The cogent being announced starts both
+/// over.
 const STARTING_ATTEMPTS: u32 = 60;
 const STARTING_DEADLINE: Duration = Duration::from_secs(600);
 /// How many answered `act` ids a connection remembers, so that a repeated
@@ -94,7 +95,8 @@ pub(crate) enum Cmd {
 pub(crate) struct Link {
     /// Counts the bound sockets; `None` while none is bound.
     pub epoch: Option<u64>,
-    /// Counts the times presence turned true.
+    /// Counts the times the relay announced the cogent after its first
+    /// word on presence.
     pub turn: u64,
     /// The client has ended.
     pub closed: bool,
@@ -343,14 +345,6 @@ struct Hello {
     answered: bool,
 }
 
-/// Why a `hello` is sent.
-#[derive(PartialEq)]
-enum Greet {
-    Bound,
-    Presence,
-    Registration,
-}
-
 /// One sensor's subscription on one connection.
 struct Subscription {
     /// Which registration of the sensor's name it is for.
@@ -450,7 +444,7 @@ impl<'a> Bound<'a> {
         });
         // `hello` is the first frame after the binding; whatever waited
         // for a socket follows it.
-        self.greet(Greet::Bound);
+        self.greet();
         let epoch = self.epoch;
         self.client
             .link
@@ -751,10 +745,11 @@ impl<'a> Bound<'a> {
         let (true, Some(present)) = (method == "aide.presence", present) else {
             return;
         };
-        let was = self.present.replace(present);
+        let first = self.present.replace(present).is_none();
+        // Every word on presence ends every subscription: the cogent left,
+        // or the one there now is a new connection.
+        self.subscriptions.clear();
         if !present {
-            // Presence turning false ends every subscription.
-            self.subscriptions.clear();
             self.client.set_connection(|connection| {
                 connection.present = false;
                 connection.ready = false;
@@ -765,10 +760,12 @@ impl<'a> Bound<'a> {
             connection.present = true;
             connection.workspace = None;
         });
-        // The relay's first word on presence is not a turn: the `hello`
-        // sent at the binding is already on its way.
-        if was == Some(false) {
-            self.greet(Greet::Presence);
+        // The relay's first word on presence needs no `hello`: the one sent
+        // at the binding is already on its way. Every later `true` is a
+        // cogent connection that has not heard from this app, whether or
+        // not a `false` came before it.
+        if !first {
+            self.greet();
             // After the `hello`, so that a request that waited for the
             // cogent follows it.
             self.client.link.send_modify(|link| link.turn += 1);
@@ -786,10 +783,11 @@ impl<'a> Bound<'a> {
             });
         }
         // With the cogent away there is nobody to tell, and a request
-        // would wake the workspace: the `hello` sent when presence turns
-        // true carries the registration as it is then.
+        // would wake the workspace: the `hello` sent when the cogent is
+        // announced carries the registration as it is then. The
+        // subscriptions of the sensors still registered are kept.
         if self.present != Some(false) {
-            self.greet(Greet::Registration);
+            self.greet();
         }
     }
 
@@ -827,13 +825,7 @@ impl<'a> Bound<'a> {
 
     /// Sends `hello`, and again while the workspace is starting or no
     /// answer comes. A later `hello` replaces it.
-    fn greet(&mut self, reason: Greet) {
-        // A `hello` after presence turned true starts over; one for a
-        // changed registration keeps the subscriptions of the sensors
-        // still registered.
-        if reason == Greet::Presence {
-            self.subscriptions.clear();
-        }
+    fn greet(&mut self) {
         let text = self.registration().to_string();
         // An unanswered `hello` that says the same is the same request: it
         // keeps its id.
@@ -895,8 +887,8 @@ impl<'a> Bound<'a> {
             }
             Err(error) => error,
         };
-        // Presence turning true sends its own `hello`, which replaces this
-        // one. `settle` has already said that the workspace is starting,
+        // The cogent being announced sends its own `hello`, which replaces
+        // this one. `settle` has already said that the workspace is starting,
         // paused or gone.
         if error.is("starting") {
             self.hello_starting += 1;
