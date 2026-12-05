@@ -24,12 +24,18 @@ HTTP carries a PUT or a GET.
 
 - A WebSocket with the subprotocol `aide.2`. The app connects to
   `wss://<api host>/v2/workspaces/<workspace id>/aide/2/frontend`; the cogent connects to `.../aide/2/backend`.
-- How a side proves who it is belongs to the relay, not to this protocol. Today an app sends its Softmax
-  credential in an `Authorization: Bearer` header on the upgrade, or as a first frame `{"auth":{"token":"..."}}`.
 - Every frame is a text frame holding one JSON object.
-- The relay's first frame to each side is the binding:
+- There is one way to prove who you are, and it is the same for the app and the cogent: the first frame a side
+  sends is `{"auth":{"token":"<credential>"}}`. Nothing else carries a credential: no header on the upgrade, no
+  cookie, nothing in the URL. So any WebSocket client will do, a browser's included. The relay closes the socket
+  with code 1008 if the first frame is anything else, if the credential is not good for this workspace, or if no
+  frame comes within 10 seconds.
+- The relay's first frame to each side, sent once it has accepted the credential, is the binding:
   `{"binding":{"frontend_id":"<uuid>","version":"2","max_message_bytes":1048576}}` (the cogent gets `backend_id`
-  in place of `frontend_id`). A side must not send a frame larger than `max_message_bytes`.
+  in place of `frontend_id`). A side must not send a frame larger than `max_message_bytes`, and sends nothing
+  between its credential and the binding.
+- A program that stands between a page and the relay, and knows the person by its own means (a cookie), sends the
+  credential frame itself and passes on the rest. What the page sends such a program is that program's business.
 
 ### What the relay does
 
