@@ -275,47 +275,125 @@ Files in `rust/` retain the source crate's [GPL-3.0-or-later license](rust/LICEN
 
 ## Native Nim client
 
-> Not ported yet: this client still speaks AIDE 1.0.0. It is being ported to AIDE 2 against the test peer below.
-
-The `softmax_aide` package in [nim](nim/) is the AIDE client for a program with a frame loop, such as a game: open a
-link, call `pump` every frame, and take what arrived. Nothing blocks and nothing calls back. It is only the protocol.
-The network is [windy](https://github.com/treeform/windy)'s WebSocket and HTTP requests, which a Polyworld game
+The `softmax_aide` package in [nim](nim/) is the AIDE 2 client for a program with a frame loop, such as a game:
+open a link, register what the app has, call `pump` every frame, and take what happened. Nothing blocks, nothing
+runs on another thread, and the app's procs are called only from inside `pump`. It is only the protocol. The
+network is [windy](https://github.com/treeform/windy)'s WebSocket and HTTP requests, which a Polyworld game
 already uses.
 
+**0.2.0 is a breaking release.** It speaks AIDE 2 and has the same few calls as the TypeScript client. Nothing of
+0.1 remains: `call`, `reply`, `refuse`, sessions, tasks, approvals, clarifications, `surfaceEvent`,
+`registerClientGuide`. A program can check `AideProtocol == "2"` when it is compiled.
+
 ```nim
+import std/json
 import softmax_aide
 
-let link = openAide(softmaxCredential())
+let link = openAide(
+  AideApp(id: "example-game", name: "Example", version: "1.0", kind: "game"),
+  coworld = AideCoworld(id: "cow_…", league: "league_…"), # only for a coworld's client
+  guide = "Example is a board game. Use move to play, and watch board to follow it.")
+
+# An actuator: what the cogent can do. Raise an AideError to refuse.
+discard link.actuator("move", "Plays one move.",
+  proc(args: JsonNode): JsonNode =
+    if not board.free(args{"to"}.getStr):
+      raise newAideError("invalid", "That square is not free.")
+    board.play(args{"to"}.getStr)
+    %*{"turn": board.turn}, # or nil
+  args = %*{"type": "object", "properties": {"to": {"type": "string"}}, "required": ["to"]})
+
+# Sensors: a subscribe part (state or events), a pull part, or both.
+let position = link.sensor("board", "The position, pushed. One square's past, pulled.",
+  subscribe = aideState(250, proc(): JsonNode = board.toJson),
+  pull = aidePull(proc(args: JsonNode): JsonNode = board.past(args{"square"}.getStr)))
+let moves = link.sensor("moves", "Each move as it is played.", subscribe = aideEvents(250))
+
 while running:
   link.pump()
   for event in link.take():
     case event.kind
-    of AideBound: discard link.sessionOpen(openId, AideScope(), "example-game", "game")
-    of AideNotification: show(event.name, event.data)
-    of AideRequest: link.refuse(event.id, "unsupported", "Not offered here.")
-    else: discard
+    of AideMessageAdded: show(event.message) # seq, role ("user" or "cogent"), text, at, asks
+    of AideChatChanged: showWorking(link.chat) # thread, busy, activity, error
+    of AideSendFailed: showUnsent(event.pending, event.error)
+    of AideConnectionChanged: showStatus(link.status)
+    of AideFault: log(event.error.message)
+  position.changed() # a hint: cheap, and safe on every frame
+  for move in played:
+    moves.emit(%*{"to": move})
+  if typed.len > 0:
+    discard link.send(typed, %*{"screen": "board"}) # the answer, when the cogent's last message asks
 ```
 
-There is no sign-in. `softmaxCredential()` is the credential `softmax login` saved for the server in
-`SOFTMAX_API_URL`, or `SOFTMAX_TOKEN`. The link looks up the account's workspace, resumes it when it is stopped,
-binds the relay, and opens another connection after every loss; `status` says where it is in words for the player.
-It does not create a workspace for an account without one. A call returns its request id, and its `AideResult` or
-`AideRefusal` arrives under that id. Pass the same id again after a `closed` or `timeout` refusal to learn what
-became of the first.
+What the app calls:
 
-Build with `-d:ssl`. The socket offers the `aide.1.0.0` subprotocol, as every AIDE client does, which windy
-supports on each of its platforms since [treeform/windy#221](https://github.com/treeform/windy/pull/221). It sends
-no request header, because a browser could not: the client says who it is in the socket's first frame,
-`{"auth": {"token": "..."}}`, and the relay binds the connection after it. For Softmax itself the socket opens on
-the API's own host, `softmax-api.softmax.com`, because softmax.com forwards a WebSocket upgrade only when it carries
-a header or a session cookie; the workspace lookup still goes through the server `softmax login` names. A link does
-not ping: like
-the TypeScript client, it learns of a lost connection when the socket closes or a call times out. Files in `nim/` are
-under the [MIT License](LICENSE).
+| Call | What it is |
+| --- | --- |
+| `openAide(app, coworld, guide, credential, server, workspaceId, recent)` | Starts a link. Returns at once. |
+| `link.actuator(name, description, run, args, returns)` | Registers an actuator. `run(args)` returns a JSON value or nil. |
+| `link.sensor(name, description, subscribe, pull, value)` | Registers a sensor, with `aideState(minIntervalMs, read)` or `aideEvents(minIntervalMs, buffer)` as its subscribe part, `aidePull(read, args)` as its pull part, or both. |
+| `sensor.changed()`, `sensor.emit(event)` | A state sensor may have changed; an events sensor has an event. |
+| `sensor.remove()`, `actuator.remove()` | Takes it out of the registration. |
+| `link.send(text, context)`, `link.cancel()` | The person's message (returns its id); stop the cogent's work. |
+| `link.messages`, `link.chat`, `link.pending` | The thread's messages in order; thread, busy, activity and error; messages not taken yet. |
+| `link.connection`, `link.status` | `socket`, `present`, `ready`, `workspace`, `error`; and the same in words for the person. |
+| `link.pump()`, `link.take()`, `link.close()` | Every frame; what happened since the last call; the end. |
 
-windy's native TLS verifies a certificate's chain but not that it belongs to the host asked for. Until windy
-checks that, the credential is exposed to anyone who can both intercept the connection and present a certificate a
-public authority issued them for another name.
+Everything else is the link's, inside `pump`: the credential frame and the binding; `hello` after each binding,
+each time the cogent comes back, and when the registration changes while the cogent is there (several changes in
+one frame make one `hello`); answering `act`, `pull`, `subscribe` and `unsubscribe`, with `too_large` for an answer
+over the frame limit and one run for an `act` id sent twice; pushing a state sensor at most once per interval and
+only when its reading's JSON text differs, and an events sensor in batches with a `dropped` count; reading the
+chat's history after each `hello` and when a message number is skipped; delivering a message again under one id
+while the workspace starts (up to ten minutes, at once when the cogent arrives) and when the connection fails, no
+answer comes in 30 seconds or the relay answers `unavailable` (six tries, backing off); and opening another
+connection, with backoff, after every loss. The relay's `paused`, `gone` and `forbidden` are final for a message:
+it comes back as an `AideSendFailed`. The schemas an app gives are advice to the cogent and are not checked here:
+`run` and `read` are the judges of their arguments, which arrive as the cogent sent them (an empty object when it
+sent none).
+
+Differences from the TypeScript client, all because a frame loop has no promises: `run` and `read` return at once
+(a slow reading stalls the frame, so keep them quick); a message that failed is handed back in an event and not
+kept for a `retry`; there is no outbox across runs of the program; and `recent` (200 unless set) is how many of a
+thread's newest messages the link reads when it first joins it, where the TypeScript client reads them all.
+
+**The credential.** There is no sign-in. `credential` is a proc asked before every connection; left out, it is
+`softmaxCredential()`: `SOFTMAX_TOKEN`, or what `softmax login` saved for the server in `SOFTMAX_API_URL`. The link
+sends it as the socket's first frame, `{"auth":{"token":"..."}}`, and nothing else until the relay binds; no header
+and no URL carries it. Without a credential, or with one Softmax refused, `connection.error` is `unauthorized` and
+the link asks again later, so a `softmax login` run meanwhile is picked up. The link looks up the account's
+workspace, resumes it when it is stopped, and looks it up again after a loss. It does not create a workspace for
+an account without one. For Softmax itself the socket opens on the API's own host, `softmax-api.softmax.com`,
+because softmax.com forwards a WebSocket upgrade only when it carries a header or a session cookie; the lookup
+still goes through the server `softmax login` names.
+
+**A stand-in relay.** Give a server and a workspace id and nothing is looked up. A server that is a WebSocket
+address is the relay itself: the socket opens at `<server>/v2/workspaces/<id>/aide/2/frontend`. In code that is
+`openAide(app, server = "ws://127.0.0.1:8787", workspaceId = "ws_local", credential = …)`; for a program already
+built, the environment does it:
+
+```sh
+SOFTMAX_API_URL=ws://127.0.0.1:8787 SOFTMAX_WORKSPACE_ID=ws_local SOFTMAX_TOKEN=any-credential ./game
+```
+
+An `http(s)` server with a workspace id also skips the lookup, and opens the socket where that Softmax server
+has it, under `/observatory`.
+
+**windy.** Build with `-d:ssl`. The socket offers the `aide.2` subprotocol, which windy supports since
+[treeform/windy#221](https://github.com/treeform/windy/pull/221); its master is what the tests run against. The
+socket needs no request header from windy. Two things windy does not do yet, on Linux and macOS, are visible here:
+
+- It does not answer a close frame: it hangs up. A relay that closes with 1008 therefore records a lost socket
+  (1006), which is why the peer's `auth_refused` step fails against windy's master while the 27 others pass. With
+  the close frame echoed in `windy/http.nim` all 28 pass.
+- It does not say with which code a socket closed. So a link cannot tell a refused credential from a relay that
+  restarted before binding: its status says the relay closed the connection and suggests `softmax login`, and it
+  tries again.
+
+A link does not ping: it learns of a lost connection when the socket closes or a request gets no answer. windy's
+native TLS verifies a certificate's chain but not that it belongs to the host asked for. Until windy checks that,
+the credential is exposed to anyone who can both intercept the connection and present a certificate a public
+authority issued them for another name. Files in `nim/` are under the [MIT License](LICENSE).
 
 ## Runtimes
 
@@ -382,8 +460,14 @@ The Nim client, with Nim 2.2, the same `npm ci`, and a windy checkout beside thi
 ```sh
 cd nim
 nim r --path:src --path:../../windy/src tests/test_workspaces.nim
-nim r --path:src --path:../../windy/src tests/test_relay_peer.nim
+nim r --path:src --path:../../windy/src tests/test_cogent_peer.nim
+nim r --path:src --path:../../windy/src tests/test_link_scenarios.nim
 ```
+
+The Nim client is ported: these start `tests/system/cogent-peer.mjs`. `test_cogent_peer.nim` runs the peer's
+default script against the test app written in Nim (`nim/tests/test_app.nim`), and `test_link_scenarios.nim`
+drives the peer as a module (`nim/tests/link_scenarios.mjs`) through what the script does not reach.
+
 The Qt client, for C++ programs with a Qt event loop, with Qt 6 (or 5.15) and its WebSockets module, CMake, and
 the same `npm ci`:
 
@@ -400,7 +484,7 @@ signals (`bound`, `lost`, `answered`, `refused`, `notified`, `requested`).
 
 `rust/tests/native_auth.rs` checks sign-in and the workspace lifecycle against a scripted platform API.
 `rust/tests/relay_peer.rs` starts the peer below with Node and drives the Rust client through it, and
-`nim/tests/test_relay_peer.nim` does the same for the Nim client, and `qt/tests/test_relay_peer.cpp` for the Qt client.
+`nim/tests/test_cogent_peer.nim` runs the Nim client against the AIDE 2 peer, and `qt/tests/test_relay_peer.cpp` for the Qt client.
 
 ## One test peer for every client
 
