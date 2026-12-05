@@ -103,6 +103,11 @@ export async function startCogentPeer(options = {}) {
 
   const current = () => connections.findLast(connection => connection.bound && connection.closeCode === null)
   const sendTo = (connection, frame) => sockets[connection.index].send(JSON.stringify(frame))
+  /** The relay closes a socket. The record says so at once: whether the app echoes the Close frame is its own affair. */
+  const closeWith = (connection, code, reason) => {
+    connection.closeCode ??= code
+    sockets[connection.index].close(code, reason)
+  }
   const everyone = frame => {
     for (const connection of connections) if (connection.bound && connection.closeCode === null) sendTo(connection, frame)
   }
@@ -135,7 +140,7 @@ export async function startCogentPeer(options = {}) {
     const lose = take(losses, method)
     const finish = (answer, then) => {
       // The work is done and the answer is lost with the connection: the outcome is unknown to the app.
-      if (lose) return sockets[connection.index].close(1012, 'Restart')
+      if (lose) return closeWith(connection, 1012, 'Restart')
       sendTo(connection, { jsonrpc: '2.0', id, ...answer })
       then?.()
     }
@@ -176,7 +181,7 @@ export async function startCogentPeer(options = {}) {
       index: connections.length, path: request.url, testClient: request.headers['x-aide-test-client'] ?? null,
       /** The credential of the first frame, or null when there was none to read. */
       token: null, bound: false,
-      /** The code the socket closed with, or null while it is open. */
+      /** The code the relay closed the socket with or, when the app closed it, the app's; null while it is open. */
       closeCode: null, hello: null,
     }
     connections.push(connection)
@@ -184,12 +189,15 @@ export async function startCogentPeer(options = {}) {
     const mine = new Set()
     socket.on('close', code => {
       clearTimeout(silence)
-      connection.closeCode = code
+      connection.closeCode ??= code
       for (const id of mine) asked.get(id)?.shift()?.reject(new Error(`The app's socket closed (${code}) before it answered.`))
     })
-    socket.on('error', () => {})
+    // A frame over the limit is closed with 1009 by the socket library itself, which then reports 1006.
+    socket.on('error', error => {
+      if (error.code === 'WS_ERR_UNSUPPORTED_MESSAGE_LENGTH') connection.closeCode ??= 1009
+    })
     // The relay closes with 1008 when the first frame is not a credential it takes, or does not come in time.
-    const silence = setTimeout(() => socket.close(1008, 'No credential'), authTimeoutMs)
+    const silence = setTimeout(() => closeWith(connection, 1008, 'No credential'), authTimeoutMs)
     socket.once('message', (bytes, isBinary) => {
       clearTimeout(silence)
       let first
@@ -200,7 +208,7 @@ export async function startCogentPeer(options = {}) {
       const wellFormed = isDeepStrictEqual(Object.keys(first ?? {}), ['auth']) && isDeepStrictEqual(Object.keys(first.auth ?? {}), ['token'])
       if (typeof token === 'string') connection.token = token
       if (!wellFormed || typeof token !== 'string' || !token || (expectedToken !== undefined && token !== expectedToken))
-        return socket.close(1008, 'Credential refused')
+        return closeWith(connection, 1008, 'Credential refused')
       connection.bound = true
       socket.send(JSON.stringify({ binding: { frontend_id: crypto.randomUUID(), version: '2', max_message_bytes: maxMessageBytes } }))
       sendTo(connection, { jsonrpc: '2.0', method: 'aide.presence', params: { present } })
@@ -210,7 +218,7 @@ export async function startCogentPeer(options = {}) {
 
       socket.on('message', (data, binary) => {
         // The relay closes on a binary frame, and drops a text frame that is not one JSON object.
-        if (binary) return socket.close(1003, 'Binary frame')
+        if (binary) return closeWith(connection, 1003, 'Binary frame')
         let frame
         try {
           frame = JSON.parse(data.toString())
@@ -352,7 +360,7 @@ export async function startCogentPeer(options = {}) {
     closeApp(code = 1012) {
       const connection = current()
       if (!connection) throw new Error('No app is bound.')
-      sockets[connection.index].close(code)
+      closeWith(connection, code)
     },
     /** The relay refuses the app's next request (of `method`, when given), though the cogent is there. */
     refuseNext: (kind = 'starting', { method, retryAfterMs = 2000 } = {}) => void refusals.push({ kind, method, retryAfterMs }),
@@ -438,9 +446,11 @@ async function runDefaultScript(peer, steps) {
   let clicksFrom
   const script = {
     async auth_refused() {
-      const first = await peer.until(() => peer.connections[0]?.closeCode != null && peer.connections[0], { timeoutMs: 15_000, what: 'the first connection to end' })
+      // What the relay did with the connection, not how the app's transport then ended it.
+      const first = await peer.until(() => peer.connections[0]?.closeCode != null && peer.connections[0], { timeoutMs: 15_000, what: 'the first connection to be closed' })
       check(first.token !== testCredential, 'the first connection must carry a credential other than test-credential')
-      check(first.closeCode === 1008 && !first.bound, `the first connection closed with ${first.closeCode}`)
+      check(first.closeCode === 1008 && !first.bound, `the first connection was closed with ${first.closeCode}`)
+      await peer.until(() => peer.state.handshakes > 1, { timeoutMs: 15_000, what: 'the app to connect again after the refusal' })
       return { token: first.token, closeCode: first.closeCode }
     },
     async handshake_refused() {
