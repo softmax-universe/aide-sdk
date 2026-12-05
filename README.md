@@ -252,26 +252,115 @@ package does not include such a proxy.
 
 ## Native Rust client
 
-> Not ported yet: this client still speaks AIDE 1.0.0. It is being ported to AIDE 2 against the test peer below.
-
-The `softmax-aide` crate in [rust](rust/) implements the native AIDE WebSocket client. Its default
-`native-auth` feature adds browser sign-in through a state-bound loopback callback, account lookup and workspace
-provisioning and resume. A relay-only application can disable the default features.
+The `softmax-aide` crate in [rust](rust/) is the AIDE 2 client for a native program on Tokio. It gives an app the
+same few calls as the TypeScript client, in Rust: connect, register actuators and sensors, and chat. The frames,
+`hello`, subscriptions, retries and reconnection are the crate's. Its default `native-auth` feature adds browser
+sign-in through a state-bound loopback callback, account lookup, and workspace provisioning and resume; an app
+that has a credential and a workspace id can disable the default features.
 
 ```rust
+use softmax_aide::aide::{self, Actuator, AideError, App, ChatEvent, Options, Sensor};
+
 let endpoints = softmax_aide::Endpoints::default();
 let http = reqwest::Client::new();
 let token = softmax_aide::sign_in::browser_sign_in(&http, &endpoints, open_browser).await?;
 let workspace = softmax_aide::workspace::ensure_running(&http, &endpoints, &token).await?;
-let (link, mut events) = softmax_aide::aide::connect(&endpoints, &token, &workspace.id).await?;
+
+let options = Options {
+    app: App::new("lmms"),
+    guide: Some("LMMS is a music editor. The person arranges tracks; use set_control to turn its knobs.".into()),
+    ..Options::default() // coworld: only for an app that is a coworld's client
+};
+// Returns at once and stays connected until `aide` is dropped or closed.
+let aide = aide::connect(&endpoints, &workspace.id, move || Some(token.clone()), options)?;
+
+// act: what the cogent can do.
+let set_control = Actuator::new("set_control", "Set one knob or slider.", |args| async move {
+    let value = args["value"].as_f64().filter(|value| (0.0..=1.0).contains(value));
+    let value = value.ok_or_else(|| AideError::new("invalid", "value is between 0 and 1."))?;
+    knobs.set(args["control"].as_str().unwrap_or(""), value).await?; // an AideError refuses
+    Ok(json!({ "value": value })) // or Value::Null for nothing to say
+});
+aide.actuator(set_control.args(json!({ "type": "object", "required": ["control", "value"] })))?;
+
+// subscribe, state: only the newest reading matters.
+let transport = Sensor::new("transport", "Whether the song is playing, and where the play head is.")
+    .state(Duration::from_millis(250), move || json!({ "playing": song.playing(), "bar": song.bar() }));
+let transport = aide.sensor(transport)?;
+transport.changed(); // a hint, on every tick if you like
+
+// subscribe, events: each one matters.
+let edits = aide.sensor(Sensor::new("user_action", "Each change the person makes.").events(Duration::from_millis(250)))?;
+edits.emit(json!({ "change": "note_added" }));
+
+// pull: one reading on request, with arguments.
+aide.sensor(Sensor::new("audio", "A rendering of some bars.").pull(|args| async move { render(args).await }))?;
+
+// chat
+let chat = aide.chat();
+let mut events = chat.events();
+chat.send("Add a drum track", Some(json!({ "screen": "song editor" }))).await?; // the cogent has it
+while let Some(event) = events.recv().await {
+    match event {
+        ChatEvent::History(messages) => draw_all(&messages), // said before the app connected
+        ChatEvent::Message(message) => draw(&message),       // said since; `asks` marks a question
+        ChatEvent::State(state) => draw_status(state.busy, state.activity, state.error),
+        ChatEvent::Thread(_) => clear(),                      // the messages start over
+    }
+}
 ```
 
-The application opens the browser and owns credential storage, session selection and the reconnect policy. Use
-`workspace::current` for a passive lookup. `aide::connect` returns after binding the socket; the receiver delivers
-notifications, requests and disconnection. Reconnect and reread session state after a disconnection.
+What differs from the TypeScript client is what Rust asks for, and a little that is left out:
 
-The native implementation was extracted from [pomme-softmax at 3f5514e](https://github.com/softmax-universe/pomme-softmax/tree/3f5514ec733b7e4f0e6ca62b1bf2ba1a48d6de71/pomme-softmax).
-Files in `rust/` retain the source crate's [GPL-3.0-or-later license](rust/LICENSE). They are excluded from the npm package.
+- **Lifetime.** `Aide` is the client: dropping it, or `aide.close().await`, ends it. `Chat`, `SensorHandle` and
+  `ActuatorHandle` are cheap handles that do not keep it open, so they are what a registered closure captures.
+- **The credential** is a closure, asked before every connection, the first and each one after a loss. When it
+  returns `None` the client stops and `connection().socket` is `Closed`. A socket the relay closes with 1008 shows
+  as the error `unauthorized`, and the next connection asks the closure again.
+- **Closures.** An actuator's `run` and a pulled `read` are async and run on tasks of their own; they refuse by
+  returning an `AideError` whose kind is `invalid`, `failed`, `forbidden`, `busy`, `not_found` or `too_large`
+  (`.with("retry_after_ms", 500)` adds to its data). A state sensor's `read` is a plain function, called on the
+  client's task at most once per interval, so it should only copy out what the app already has.
+- **The connection.** `aide.connection()` is `{ socket, present, ready, workspace, error }` as in the table above,
+  and `aide.watch_connection()` is a `tokio::sync::watch` receiver of it. `aide.reconnect()` skips the current
+  pause. The client pings the socket every 20 seconds and connects again when nothing has come back for 60.
+- **Chat.** `chat.send` queues the message when it is called, behind the ones sent before it, and its future
+  resolves when the cogent has it; a message is delivered whether or not the future is awaited. It is retried
+  under one id exactly as described under [Chat](#chat). There is no outbox, `pending` list, `retry` or `discard`:
+  a refusal is what the future returns. `chat.snapshot()` is `{ thread, messages, state }`; `chat.cancel()`
+  resolves to whether the cogent was working.
+- **History.** `Options::history` is how many of the messages said before the app connected are read, the newest
+  that many (`None` reads the whole thread, as the TypeScript client does). They arrive as one or more
+  `ChatEvent::History`; everything said after the app first joined the thread is a `ChatEvent::Message`, also
+  when it was said while the connection was down.
+- **No `onError`.** A closure that panics is answered `failed`. A reading too large for one frame is not pushed,
+  and an event too large for one is dropped and counted in the next push's `dropped`.
+
+**A local stand-in relay.** `aide::connect` contacts nothing but the socket, which it opens at
+`<endpoints.api>/v2/workspaces/<workspace id>/aide/2/frontend` (`ws:` for an `http:` API). So an `Endpoints`
+whose `api` is the stand-in's address, or `SOFTMAX_API` in the environment of an app that uses
+`Endpoints::default()`, and any workspace id are all it takes, with no sign-in and no workspace lookup. Against
+the test peer below:
+
+```sh
+PEER_SCRIPT=none PEER_PORT=8787 node tests/system/cogent-peer.mjs
+```
+
+```rust
+let endpoints = Endpoints { site: String::new(), api: "http://127.0.0.1:8787".into() };
+let aide = aide::connect(&endpoints, "ws_local", || Some("any-credential".into()), options)?;
+```
+
+For Softmax's own API (`https://softmax.com/api/observatory`, the default) the socket opens on the API's own
+host, `wss://softmax-api.softmax.com/v2/workspaces/…`, because softmax.com forwards a WebSocket upgrade only when
+it carries a header or a session cookie, and this client's carries neither: its credential is the socket's first
+frame. The sign-in and the workspace lookup still go through softmax.com.
+
+The crate began as an extraction from [pomme-softmax at 3f5514e](https://github.com/softmax-universe/pomme-softmax/tree/3f5514ec733b7e4f0e6ca62b1bf2ba1a48d6de71/pomme-softmax),
+as a client of AIDE 1.0.0, and was rewritten for AIDE 2 in 0.2.0; nothing of the earlier interface remains
+(`Aide::call`, `Incoming`, `RpcError`, `Scope`, sessions, state, tasks, approvals, clarification calls,
+`surface_event`, `register_client_guide`). Files in `rust/` retain the source crate's
+[GPL-3.0-or-later license](rust/LICENSE). They are excluded from the npm package.
 
 ## Native Nim client
 
@@ -362,10 +451,7 @@ helper and the workspace client against a scripted platform API. None of this ne
 registry for the install step. The peer is a protocol fixture, not a workspace: these tests do not establish
 hosted authentication or model work.
 
-> The commands below are for the native clients, which are not ported yet. They start
-> `tests/system/relay-peer.mjs`, the AIDE 1.0.0 peer this release removes, so they fail until each client is ported.
-
-The native crate, with Rust through `rustup` and the same `npm ci`:
+The Rust client, with Rust through `rustup` and the same `npm ci`:
 
 ```sh
 cd rust
@@ -376,6 +462,13 @@ cargo fmt --check
 ```
 
 `rust/rust-toolchain.toml` names the Rust release these run with, here and in CI; `rustup` installs it on first use.
+`rust/tests/cogent_peer.rs` starts the test peer with Node, runs the conventional test app written with the Rust
+client through the peer's whole default script, and then checks against an unscripted peer what the script does
+not reach (two apps on one thread, `Options::history`, a registration change, a missing credential, closing).
+`rust/tests/native_auth.rs` checks sign-in and the workspace lifecycle against a scripted platform API.
+
+> The commands below are for the Nim and Qt clients, which are not ported yet. They start
+> `tests/system/relay-peer.mjs`, the AIDE 1.0.0 peer this release removes, so they fail until each client is ported.
 
 The Nim client, with Nim 2.2, the same `npm ci`, and a windy checkout beside this repository:
 
@@ -398,9 +491,8 @@ protocol: the network is Qt's (`QWebSocket`, `QNetworkAccessManager`), and it do
 credential `softmax login` saved, finds the account's workspace, wakes it when stopped, and reports through
 signals (`bound`, `lost`, `answered`, `refused`, `notified`, `requested`).
 
-`rust/tests/native_auth.rs` checks sign-in and the workspace lifecycle against a scripted platform API.
-`rust/tests/relay_peer.rs` starts the peer below with Node and drives the Rust client through it, and
-`nim/tests/test_relay_peer.nim` does the same for the Nim client, and `qt/tests/test_relay_peer.cpp` for the Qt client.
+`nim/tests/test_relay_peer.nim` starts a peer with Node and drives the Nim client through it, and
+`qt/tests/test_relay_peer.cpp` does the same for the Qt client.
 
 ## One test peer for every client
 

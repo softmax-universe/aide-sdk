@@ -1,792 +1,811 @@
-//! The frontend side of AIDE 1.0.0: one WebSocket to the workspace's relay,
-//! carrying JSON-RPC 2.0 both ways.
+//! The app end of AIDE 2. `PROTOCOL.md` at the root of this repository is the
+//! whole protocol: four verbs (chat, act, subscribe, pull) and a registration
+//! of the app's sensors and actuators.
 //!
-//! The connection is a task that owns the socket. [`Aide`] sends it requests
-//! and waits for their answers; everything the workspace starts itself
-//! (notifications, and requests it makes of the frontend) comes out of the
-//! [`Incoming`] channel. The task never reconnects: when the socket ends it
-//! says so with [`Incoming::Closed`] and the owner opens a new one, then
-//! reads state again, because AIDE doesn't replay notifications.
+//! An app calls [`connect`], registers what it has with [`Aide::sensor`] and
+//! [`Aide::actuator`], and talks through [`Aide::chat`]. Everything on the
+//! wire is this module's work: the credential frame, the binding, `hello` and
+//! when it is sent again, subscriptions and their timing, answers to the
+//! cogent's requests, the chat's history, retries, and connecting again after
+//! every loss.
 
-use std::collections::HashMap;
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+mod chat;
+mod link;
 
-use futures_util::{SinkExt, StreamExt};
-use serde_json::{Value, json};
-use tokio::sync::{mpsc, oneshot};
-use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-use tokio_tungstenite::tungstenite::http::HeaderValue;
-use tokio_tungstenite::tungstenite::http::header::{AUTHORIZATION, SEC_WEBSOCKET_PROTOCOL};
-use tokio_tungstenite::tungstenite::{Message, Utf8Bytes};
-use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
 
-use crate::{Endpoints, Error};
+use serde_json::{Map, Value, json};
+use tokio::sync::{mpsc, oneshot, watch};
 
-const SUBPROTOCOL: &str = "aide.1.0.0";
-/// The relay expires a request after 30 seconds; a little longer here so its
-/// own answer wins when both would fire.
-const CALL_TIMEOUT: Duration = Duration::from_secs(35);
-/// A socket can die without a close ever arriving. Pinging finds that out.
-const PING_EVERY: Duration = Duration::from_secs(20);
-const DEAD_AFTER: Duration = Duration::from_secs(60);
-/// The contract's message limit, for a binding frame that names none.
-const DEFAULT_MAX_MESSAGE_BYTES: usize = 1024 * 1024;
+pub use chat::{Chat, ChatError, ChatEvent, ChatSnapshot, ChatState, Message, Receipt, Role};
 
-type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
-/// The callers waiting on an answer, by request id.
-type Pending = HashMap<String, oneshot::Sender<Result<Value, RpcError>>>;
+use crate::Endpoints;
+use link::Cmd;
 
-/// Where a session, and everything said in it, belongs.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Scope {
-    Workspace,
-    Coworld { coworld: String, league: String },
-}
+/// Softmax's API as softmax.com serves it, and the API's own host, where
+/// a socket that carries no header can be opened.
+const SOFTMAX_API: &str = "https://softmax.com/api/observatory";
+const SOFTMAX_API_HOST: &str = "wss://softmax-api.softmax.com";
+/// The guide's limit, from the protocol.
+const GUIDE_LIMIT_BYTES: usize = 32 * 1024;
+/// How many events a sensor holds between two pushes unless it says.
+const DEFAULT_EVENT_BUFFER: usize = 256;
 
-impl Scope {
-    pub fn to_json(&self) -> Value {
-        match self {
-            Self::Workspace => json!({ "scope": "workspace", "coworld": null, "league": null }),
-            Self::Coworld { coworld, league } => {
-                json!({ "scope": "coworld", "coworld": coworld, "league": league })
-            }
-        }
-    }
-}
-
-/// A refused or failed request.
-#[derive(Clone, Debug, thiserror::Error)]
+/// A failure with the protocol's kind for it (`invalid`, `busy`, `paused`
+/// and so on) or one of this client's own: `transport_unavailable` (the
+/// connection closed or no answer came in time, so the outcome is unknown)
+/// and `unauthorized` (the relay refused the credential).
+///
+/// An actuator or a pulled sensor refuses by returning one whose kind is
+/// `invalid`, `failed`, `forbidden`, `busy`, `not_found` or `too_large`; any
+/// other kind is answered as `failed`.
+#[derive(Clone, Debug, PartialEq, thiserror::Error)]
 #[error("{message}")]
-pub struct RpcError {
-    pub code: i64,
+pub struct AideError {
+    pub kind: String,
+    /// For a person or a model to read.
     pub message: String,
-    /// `error.data.code`: `unsupported`, `starting`, `forbidden` and so on,
-    /// or `closed` / `timeout` for the two this client raises itself.
-    pub kind: Option<String>,
-    pub retry_after_ms: Option<u64>,
-    /// With `inference_unavailable`: the class of what stops model work
-    /// (`budget_exhausted`, `rate_limited` and so on), when AIDE knows it.
-    pub reason: Option<String>,
-    /// With `inference_unavailable`: when model work may start again.
-    pub until: Option<String>,
+    /// The error's `data` besides its kind, such as `retry_after_ms`,
+    /// `reason` or `until`.
+    pub data: Map<String, Value>,
 }
 
-impl RpcError {
-    fn local(kind: &str, message: &str) -> Self {
+impl AideError {
+    pub fn new(kind: &str, message: impl Into<String>) -> Self {
         Self {
-            code: -32000,
-            message: message.to_owned(),
-            kind: Some(kind.to_owned()),
-            retry_after_ms: None,
-            reason: None,
-            until: None,
+            kind: kind.to_owned(),
+            message: message.into(),
+            data: Map::new(),
         }
     }
 
-    /// The answer for a request this frontend doesn't take.
-    pub fn unsupported(method: &str) -> Self {
-        Self::local(
-            "unsupported",
-            &format!("This client doesn't support {method}."),
-        )
+    /// Adds a member to the error's `data`.
+    pub fn with(mut self, key: &str, value: impl Into<Value>) -> Self {
+        self.data.insert(key.to_owned(), value.into());
+        self
     }
 
     pub fn is(&self, kind: &str) -> bool {
-        self.kind.as_deref() == Some(kind)
+        self.kind == kind
     }
 
-    fn from_json(error: &Value) -> Self {
-        let data = error.get("data");
-        let text = |key: &str| data.and_then(|data| data.get(key)?.as_str().map(str::to_owned));
+    /// A text member of the error's `data`, such as `reason` or `until`.
+    pub fn text(&self, key: &str) -> Option<&str> {
+        self.data.get(key)?.as_str()
+    }
+
+    pub(crate) fn lost(message: &str) -> Self {
+        Self::new("transport_unavailable", message)
+    }
+
+    /// The `error` member of an answer.
+    pub(crate) fn from_answer(error: &Value) -> Self {
+        let mut data = match error.get("data") {
+            Some(Value::Object(data)) => data.clone(),
+            _ => Map::new(),
+        };
+        let kind = match data.remove("code") {
+            Some(Value::String(kind)) => kind,
+            _ if error.get("code").and_then(Value::as_i64) == Some(-32601) => "unsupported".into(),
+            _ => "failed".into(),
+        };
+        let message = error.get("message").and_then(Value::as_str);
         Self {
-            code: error.get("code").and_then(Value::as_i64).unwrap_or(-32603),
-            message: error
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or("The workspace refused the request")
-                .to_owned(),
-            kind: text("code"),
-            retry_after_ms: data.and_then(|data| data.get("retry_after_ms")?.as_u64()),
-            reason: text("reason"),
-            until: text("until"),
-        }
-    }
-
-    fn to_json(&self) -> Value {
-        match &self.kind {
-            Some(kind) => {
-                json!({ "code": self.code, "message": self.message, "data": { "code": kind } })
-            }
-            None => json!({ "code": self.code, "message": self.message }),
+            kind,
+            message: message.unwrap_or("The request was refused.").to_owned(),
+            data,
         }
     }
 }
 
-/// What arrives without being asked for.
-#[derive(Debug)]
-pub enum Incoming {
-    Notification {
-        method: String,
-        params: Value,
-    },
-    /// A request the workspace makes of this frontend. Answer it with
-    /// [`Aide::reply`], or it expires.
-    Request {
-        id: Value,
-        method: String,
-        params: Value,
-    },
-    /// The connection ended, and why. Always the last thing sent.
-    Closed(String),
+/// The program. `id` is the same on every run.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct App {
+    pub id: String,
+    pub name: Option<String>,
+    pub version: Option<String>,
+    pub kind: Option<String>,
 }
 
-enum Outgoing {
-    Call {
-        id: String,
-        /// The whole JSON-RPC request, serialized.
-        frame: String,
-        reply: oneshot::Sender<Result<Value, RpcError>>,
-    },
-    Reply {
-        id: Value,
-        result: Result<Value, RpcError>,
-    },
-}
-
-/// A live connection. Dropping every clone closes it.
-#[derive(Clone)]
-pub struct Aide {
-    tx: mpsc::UnboundedSender<Outgoing>,
-    /// The largest message the relay takes, from its binding frame.
-    max_message_bytes: usize,
-}
-
-/// Opens the frontend connection to `workspace_id` as the account `token`
-/// belongs to. Returns once the relay has bound the connection.
-pub async fn connect(
-    endpoints: &Endpoints,
-    token: &str,
-    workspace_id: &str,
-) -> Result<(Aide, mpsc::UnboundedReceiver<Incoming>), Error> {
-    let url = endpoints
-        .route(&format!(
-            "/v2/workspaces/{}/aide/1.0.0/frontend",
-            crate::id_segment(workspace_id)?
-        ))
-        .replacen("http", "ws", 1);
-    let mut request = url
-        .into_client_request()
-        .map_err(|e| Error::Other(format!("Bad workspace address: {e}")))?;
-    let bearer = HeaderValue::from_str(&format!("Bearer {token}"))
-        .map_err(|_| Error::Other("The stored Softmax credential isn't usable".into()))?;
-    request.headers_mut().insert(AUTHORIZATION, bearer);
-    request.headers_mut().insert(
-        SEC_WEBSOCKET_PROTOCOL,
-        HeaderValue::from_static(SUBPROTOCOL),
-    );
-
-    let (mut socket, _) =
-        tokio_tungstenite::connect_async_tls_with_config(request, None, false, Some(tls()?))
-            .await
-            .map_err(connect_error)?;
-    // The relay's first frame binds the connection; nothing can be sent
-    // before it.
-    let unbound = || Error::Other("The workspace relay didn't bind the connection".into());
-    let max_message_bytes = match tokio::time::timeout(CALL_TIMEOUT, socket.next()).await {
-        Ok(Some(Ok(Message::Text(text)))) => binding_limit(&text).ok_or_else(unbound)?,
-        Ok(Some(Err(e))) => return Err(Error::Network(e.to_string())),
-        _ => return Err(unbound()),
-    };
-
-    let (tx, rx) = mpsc::unbounded_channel();
-    let (events_tx, events_rx) = mpsc::unbounded_channel();
-    tokio::spawn(run(socket, rx, events_tx));
-    let aide = Aide {
-        tx,
-        max_message_bytes,
-    };
-    Ok((aide, events_rx))
-}
-
-fn tls() -> Result<Connector, Error> {
-    use rustls_platform_verifier::BuilderVerifierExt;
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let config = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .and_then(|builder| builder.with_platform_verifier())
-        .map_err(|e| Error::Other(format!("Couldn't set up TLS: {e}")))?
-        .with_no_client_auth();
-    Ok(Connector::Rustls(Arc::new(config)))
-}
-
-fn connect_error(e: tokio_tungstenite::tungstenite::Error) -> Error {
-    use tokio_tungstenite::tungstenite::Error as Ws;
-    match e {
-        Ws::Http(response) if matches!(response.status().as_u16(), 401 | 403) => Error::SignedOut,
-        Ws::Http(response) => Error::Http {
-            status: response.status().as_u16(),
-            detail: "the workspace relay refused the connection".into(),
-        },
-        other => Error::Network(other.to_string()),
+impl App {
+    pub fn new(id: &str) -> Self {
+        Self {
+            id: id.to_owned(),
+            ..Self::default()
+        }
     }
 }
 
-/// The message limit a binding frame sets, or `None` for any other frame.
-fn binding_limit(text: &str) -> Option<usize> {
-    let frame = serde_json::from_str::<Value>(text).ok()?;
-    let binding = frame.get("binding")?;
-    let limit = binding.get("max_message_bytes").and_then(Value::as_u64);
-    Some(limit.map_or(DEFAULT_MAX_MESSAGE_BYTES, |limit| limit as usize))
+/// The Softmax coworld, and the league in it, that the app is a client of.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Coworld {
+    pub id: String,
+    pub league: Option<String>,
 }
 
-async fn run(
-    mut socket: Socket,
-    mut outgoing: mpsc::UnboundedReceiver<Outgoing>,
-    events: mpsc::UnboundedSender<Incoming>,
-) {
-    let mut pending = Pending::new();
-    let mut ping = tokio::time::interval(PING_EVERY);
-    ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut last_heard = Instant::now();
+/// What the app says of itself in every `hello`, besides its sensors and
+/// actuators.
+#[derive(Clone, Debug, Default)]
+pub struct Options {
+    pub app: App,
+    /// Only for an app that is a coworld's client.
+    pub coworld: Option<Coworld>,
+    /// Prose for the cogent: what the app is, what the person does in it,
+    /// how to use its sensors and actuators. At most 32 KiB.
+    pub guide: Option<String>,
+    /// How many of the messages said before the app connected to read: the
+    /// newest that many. `None` reads the whole thread.
+    pub history: Option<u64>,
+}
 
-    let why = loop {
-        tokio::select! {
-            frame = socket.next() => match frame {
-                Some(Ok(Message::Text(text))) => {
-                    last_heard = Instant::now();
-                    route(&text, &mut pending, &events);
-                }
-                Some(Ok(Message::Close(frame))) => {
-                    break frame.map_or_else(
-                        || "the workspace relay closed the connection".to_owned(),
-                        |frame| format!("the workspace relay closed the connection ({})", frame.code),
-                    );
-                }
-                Some(Ok(_)) => last_heard = Instant::now(),
-                Some(Err(e)) => break e.to_string(),
-                None => break "the connection ended".to_owned(),
+type Boxed<T> = Pin<Box<dyn Future<Output = T> + Send>>;
+/// An actuator's `run` or a sensor's pulled `read`.
+pub(crate) type Run = Arc<dyn Fn(Value) -> Boxed<Result<Value, AideError>> + Send + Sync>;
+pub(crate) type Read = Arc<dyn Fn() -> Value + Send + Sync>;
+
+fn boxed<F, Fut>(run: F) -> Run
+where
+    F: Fn(Value) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<Value, AideError>> + Send + 'static,
+{
+    Arc::new(move |args| Box::pin(run(args)))
+}
+
+/// Something the cogent can do in the app.
+pub struct Actuator {
+    name: String,
+    description: String,
+    args: Option<Value>,
+    result: Option<Value>,
+    run: Run,
+}
+
+impl Actuator {
+    /// `run` does it, and returns what there is to say: any JSON value, or
+    /// `Value::Null` for nothing. It gets the arguments as the cogent sent
+    /// them (`Value::Null` without any) and is their judge: to refuse, it
+    /// returns an [`AideError`]. One `act` is run once, also when the cogent
+    /// sends it twice.
+    pub fn new<F, Fut>(name: &str, description: &str, run: F) -> Self
+    where
+        F: Fn(Value) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Value, AideError>> + Send + 'static,
+    {
+        Self {
+            name: name.to_owned(),
+            description: description.to_owned(),
+            args: None,
+            result: None,
+            run: boxed(run),
+        }
+    }
+
+    /// A JSON Schema of what `run` takes. It is advice to the cogent: give
+    /// ranges and steps (`minimum`, `maximum`, `multipleOf`, `enum`) where
+    /// they exist. This client does not validate against it.
+    pub fn args(mut self, schema: Value) -> Self {
+        self.args = Some(schema);
+        self
+    }
+
+    /// A JSON Schema of what `run` returns.
+    pub fn result(mut self, schema: Value) -> Self {
+        self.result = Some(schema);
+        self
+    }
+}
+
+pub(crate) enum Reports {
+    State(Read),
+    Events { buffer: usize },
+}
+
+pub(crate) struct Subscribe {
+    pub min_interval_ms: u64,
+    pub reports: Reports,
+}
+
+/// Something the cogent can watch (`subscribe`), ask for (`pull`), or both.
+/// Give it at least one of [`state`](Self::state), [`events`](Self::events)
+/// and [`pull`](Self::pull).
+pub struct Sensor {
+    name: String,
+    description: String,
+    value: Option<Value>,
+    subscribe: Option<Subscribe>,
+    pull: Option<Run>,
+    pull_args: Option<Value>,
+}
+
+impl Sensor {
+    pub fn new(name: &str, description: &str) -> Self {
+        Self {
+            name: name.to_owned(),
+            description: description.to_owned(),
+            value: None,
+            subscribe: None,
+            pull: None,
+            pull_args: None,
+        }
+    }
+
+    /// A JSON Schema of what it reports.
+    pub fn value(mut self, schema: Value) -> Self {
+        self.value = Some(schema);
+        self
+    }
+
+    /// Pushed while the cogent is subscribed, where only the newest reading
+    /// matters. `read` returns the whole reading, now. It is called when the
+    /// cogent subscribes and after [`SensorHandle::changed`], at most once
+    /// per interval, on the client's own task: it must not block.
+    pub fn state(
+        mut self,
+        min_interval: Duration,
+        read: impl Fn() -> Value + Send + Sync + 'static,
+    ) -> Self {
+        self.subscribe = Some(Subscribe {
+            min_interval_ms: millis(min_interval),
+            reports: Reports::State(Arc::new(read)),
+        });
+        self
+    }
+
+    /// Pushed while the cogent is subscribed, where each event matters. Add
+    /// them with [`SensorHandle::emit`]. Between two pushes it holds at most
+    /// 256 events, or what [`buffer`](Self::buffer) says.
+    pub fn events(mut self, min_interval: Duration) -> Self {
+        self.subscribe = Some(Subscribe {
+            min_interval_ms: millis(min_interval),
+            reports: Reports::Events {
+                buffer: DEFAULT_EVENT_BUFFER,
             },
-            out = outgoing.recv() => {
-                let frame = match out {
-                    // Every handle is gone: nobody wants this connection.
-                    None => break "closed".to_owned(),
-                    Some(Outgoing::Call { id, frame, reply }) => {
-                        pending.insert(id, reply);
-                        frame
-                    }
-                    Some(Outgoing::Reply { id, result }) => match result {
-                        Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
-                        Err(error) => json!({ "jsonrpc": "2.0", "id": id, "error": error.to_json() }),
-                    }
-                    .to_string(),
-                };
-                if let Err(e) = socket.send(Message::Text(Utf8Bytes::from(frame))).await {
-                    break e.to_string();
-                }
-            }
-            _ = ping.tick() => {
-                if last_heard.elapsed() > DEAD_AFTER {
-                    break "the workspace relay stopped answering".to_owned();
-                }
-                if let Err(e) = socket.send(Message::Ping(Default::default())).await {
-                    break e.to_string();
-                }
-            }
-        }
-    };
-
-    for (_, reply) in pending.drain() {
-        let _ = reply.send(Err(RpcError::local(
-            "closed",
-            "The connection to the cogent closed",
-        )));
+        });
+        self
     }
-    let _ = socket.close(None).await;
-    let _ = events.send(Incoming::Closed(why));
+
+    /// How many events are held between two pushes before the oldest are
+    /// let go. Call it after [`events`](Self::events).
+    pub fn buffer(mut self, events: usize) -> Self {
+        if let Some(Subscribe {
+            reports: Reports::Events { buffer },
+            ..
+        }) = &mut self.subscribe
+        {
+            *buffer = events.max(1);
+        }
+        self
+    }
+
+    /// One reading on request, with arguments: for what is too costly to
+    /// push. `read` may take as long as it needs, and refuses as an
+    /// actuator does.
+    pub fn pull<F, Fut>(mut self, read: F) -> Self
+    where
+        F: Fn(Value) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Value, AideError>> + Send + 'static,
+    {
+        self.pull = Some(boxed(read));
+        self
+    }
+
+    /// A JSON Schema of the arguments a pull takes.
+    pub fn pull_args(mut self, schema: Value) -> Self {
+        self.pull_args = Some(schema);
+        self
+    }
 }
 
-/// One frame to whoever it's for: the caller waiting on its id, or the owner.
-fn route(text: &str, pending: &mut Pending, events: &mpsc::UnboundedSender<Incoming>) {
-    let Ok(mut frame) = serde_json::from_str::<Value>(text) else {
-        return;
-    };
-    let method = frame
-        .get("method")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    let id = frame.get("id").filter(|id| !id.is_null()).cloned();
-    let params = frame.get_mut("params").map_or(Value::Null, Value::take);
-    match (method, id) {
-        (Some(method), Some(id)) => {
-            let _ = events.send(Incoming::Request { id, method, params });
-        }
-        (Some(method), None) => {
-            let _ = events.send(Incoming::Notification { method, params });
-        }
-        (None, Some(id)) => {
-            let Some(reply) = id.as_str().and_then(|id| pending.remove(id)) else {
-                return;
-            };
-            let _ = reply.send(match frame.get("error") {
-                Some(error) => Err(RpcError::from_json(error)),
-                None => Ok(frame.get_mut("result").map_or(Value::Null, Value::take)),
-            });
-        }
-        (None, None) => {}
+fn millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// What the app has registered. The handles add to it and the connection
+/// reads it.
+#[derive(Default)]
+pub(crate) struct Registry {
+    /// Tells one registration of a name from a later one of the same name.
+    next: u64,
+    pub sensors: Vec<(u64, Sensor)>,
+    pub actuators: Vec<(u64, Actuator)>,
+}
+
+impl Registry {
+    pub fn sensor(&self, name: &str) -> Option<&(u64, Sensor)> {
+        self.sensors.iter().find(|(_, sensor)| sensor.name == name)
     }
+
+    pub fn run_of(&self, actuator: &str) -> Option<Run> {
+        let found = self.actuators.iter().find(|(_, a)| a.name == actuator);
+        found.map(|(_, actuator)| Arc::clone(&actuator.run))
+    }
+
+    /// The sensors and actuators as a `hello` lists them.
+    pub fn listed(&self) -> (Vec<Value>, Vec<Value>) {
+        let sensors = self.sensors.iter().map(|(_, sensor)| {
+            let mut listed = json!({ "name": sensor.name, "description": sensor.description });
+            if let Some(subscribe) = &sensor.subscribe {
+                let reports = match subscribe.reports {
+                    Reports::State(_) => "state",
+                    Reports::Events { .. } => "events",
+                };
+                listed["subscribe"] =
+                    json!({ "reports": reports, "min_interval_ms": subscribe.min_interval_ms });
+            }
+            if sensor.pull.is_some() {
+                listed["pull"] = match &sensor.pull_args {
+                    Some(args) => json!({ "args": args }),
+                    None => json!({}),
+                };
+            }
+            if let Some(value) = &sensor.value {
+                listed["value"] = value.clone();
+            }
+            listed
+        });
+        let actuators = self.actuators.iter().map(|(_, actuator)| {
+            let mut listed = json!({ "name": actuator.name, "description": actuator.description });
+            if let Some(args) = &actuator.args {
+                listed["args"] = args.clone();
+            }
+            if let Some(result) = &actuator.result {
+                listed["result"] = result.clone();
+            }
+            listed
+        });
+        (sensors.collect(), actuators.collect())
+    }
+}
+
+/// `^[a-z][a-z0-9_]{0,63}$`
+fn name_ok(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    bytes.next().is_some_and(|b| b.is_ascii_lowercase())
+        && name.len() <= 64
+        && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+/// What registering a sensor returns.
+#[derive(Clone)]
+pub struct SensorHandle {
+    name: String,
+    id: u64,
+    registry: Weak<Mutex<Registry>>,
+    cmds: mpsc::UnboundedSender<Cmd>,
+}
+
+impl SensorHandle {
+    /// A `state` sensor's reading may have changed. Cheap, and safe to call
+    /// on every frame: while the cogent is subscribed the client reads at
+    /// most once per interval and pushes only a reading whose JSON text
+    /// differs from the last one pushed. With no subscription nothing is
+    /// read.
+    pub fn changed(&self) {
+        let _ = self.cmds.send(Cmd::Changed {
+            sensor: self.name.clone(),
+            id: self.id,
+        });
+    }
+
+    /// Adds an event to an `events` sensor. Events between two pushes travel
+    /// together, in order. It is dropped when the cogent is not subscribed.
+    pub fn emit(&self, event: Value) {
+        let _ = self.cmds.send(Cmd::Emit {
+            sensor: self.name.clone(),
+            id: self.id,
+            event: event.to_string(),
+        });
+    }
+
+    /// Takes the sensor out of the registration.
+    pub fn remove(&self) {
+        let Some(registry) = self.registry.upgrade() else {
+            return;
+        };
+        let mut registry = registry.lock().unwrap();
+        let before = registry.sensors.len();
+        registry.sensors.retain(|(id, _)| *id != self.id);
+        if registry.sensors.len() != before {
+            let _ = self.cmds.send(Cmd::Registered);
+        }
+    }
+}
+
+/// What registering an actuator returns.
+#[derive(Clone)]
+pub struct ActuatorHandle {
+    id: u64,
+    registry: Weak<Mutex<Registry>>,
+    cmds: mpsc::UnboundedSender<Cmd>,
+}
+
+impl ActuatorHandle {
+    /// Takes the actuator out of the registration.
+    pub fn remove(&self) {
+        let Some(registry) = self.registry.upgrade() else {
+            return;
+        };
+        let mut registry = registry.lock().unwrap();
+        let before = registry.actuators.len();
+        registry.actuators.retain(|(id, _)| *id != self.id);
+        if registry.actuators.len() != before {
+            let _ = self.cmds.send(Cmd::Registered);
+        }
+    }
+}
+
+impl std::fmt::Debug for SensorHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "SensorHandle({})", self.name)
+    }
+}
+
+impl std::fmt::Debug for ActuatorHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ActuatorHandle")
+    }
+}
+
+impl std::fmt::Debug for Aide {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Aide({:?})", self.connection())
+    }
+}
+
+/// Where the one socket to the relay stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Socket {
+    /// Until the relay binds a socket, and again after each loss.
+    Connecting,
+    Bound,
+    /// The client was closed, or there was no credential to connect with.
+    Closed,
+}
+
+/// What the relay last said when it refused a request for want of a cogent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Workspace {
+    /// It is being woken. The client keeps asking.
+    Starting,
+    /// Its owner paused it.
+    Paused,
+    /// It no longer exists.
+    Gone,
+}
+
+/// What a host can show of the link to the cogent.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Connection {
+    pub socket: Socket,
+    /// Whether the cogent is connected to the relay.
+    pub present: bool,
+    /// Whether the cogent has answered this connection's `hello`: it knows
+    /// the app, and chat works.
+    pub ready: bool,
+    /// `None` once the cogent is back.
+    pub workspace: Option<Workspace>,
+    /// Why the link is not ready, when it is none of the above: a refused
+    /// credential (`unauthorized`), or a `hello` refused for good, as with
+    /// the relay's `forbidden`.
+    pub error: Option<AideError>,
+}
+
+/// What the handles and the connection's task share.
+pub(crate) struct Shared {
+    pub connection: watch::Sender<Connection>,
+    pub chat: Mutex<ChatSnapshot>,
+    pub listeners: Mutex<Vec<mpsc::UnboundedSender<ChatEvent>>>,
+}
+
+/// An app's link to its person's cogent, made by [`connect`]. It stays
+/// connected until it is dropped or [closed](Self::close). The handles it
+/// gives out ([`Chat`], [`SensorHandle`], [`ActuatorHandle`]) do not keep it
+/// open, so they are what a closure registered here should hold.
+pub struct Aide {
+    registry: Arc<Mutex<Registry>>,
+    cmds: mpsc::UnboundedSender<Cmd>,
+    shared: Arc<Shared>,
+    chat: Chat,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+/// Connects an app to the cogent of the workspace `workspace_id`, and keeps
+/// it connected. It returns at once; [`Aide::connection`] says how far the
+/// connection has got. Call it on a Tokio runtime.
+///
+/// The socket is `<endpoints.api>/v2/workspaces/<workspace_id>/aide/2/frontend`
+/// (`ws:` for an `http:` API; for Softmax's own API, on its host
+/// `softmax-api.softmax.com`). Nothing else is contacted, so `endpoints` and
+/// a workspace id are all a local stand-in relay needs.
+///
+/// `credential` is asked before every connection, the first and each one
+/// after a loss, and what it returns is sent as the socket's first frame.
+/// When it returns `None` the client stops, and says so in its connection.
+pub fn connect(
+    endpoints: &Endpoints,
+    workspace_id: &str,
+    credential: impl Fn() -> Option<String> + Send + Sync + 'static,
+    options: Options,
+) -> Result<Aide, AideError> {
+    if options.app.id.is_empty() {
+        return Err(AideError::new("invalid", "An app needs an id."));
+    }
+    if options
+        .guide
+        .as_ref()
+        .is_some_and(|guide| guide.len() > GUIDE_LIMIT_BYTES)
+    {
+        return Err(AideError::new(
+            "invalid",
+            "The guide is longer than 32 KiB.",
+        ));
+    }
+    let url = socket_url(endpoints, workspace_id)?;
+
+    let (cmds, inbox) = mpsc::unbounded_channel();
+    let (connection, _) = watch::channel(Connection {
+        socket: Socket::Connecting,
+        present: false,
+        ready: false,
+        workspace: None,
+        error: None,
+    });
+    let shared = Arc::new(Shared {
+        connection,
+        chat: Mutex::new(ChatSnapshot::default()),
+        listeners: Mutex::new(Vec::new()),
+    });
+    let registry = Arc::new(Mutex::new(Registry::default()));
+    let (link, link_seen) = watch::channel(link::Link::default());
+    let chat = Chat::start(Arc::clone(&shared), cmds.clone(), link_seen);
+    let client = link::Client {
+        url,
+        tls: link::tls()?,
+        credential: Box::new(credential),
+        options,
+        registry: Arc::clone(&registry),
+        inbox,
+        cmds: cmds.clone(),
+        shared: Arc::clone(&shared),
+        link,
+    };
+    Ok(Aide {
+        registry,
+        cmds,
+        shared,
+        chat,
+        task: Some(tokio::spawn(client.run())),
+    })
+}
+
+/// Where the app's socket to the workspace's relay opens.
+fn socket_url(endpoints: &Endpoints, workspace_id: &str) -> Result<String, AideError> {
+    let workspace = crate::id_segment(workspace_id)
+        .map_err(|_| AideError::new("invalid", "That is not a workspace id."))?;
+    let path = format!("/v2/workspaces/{workspace}/aide/2/frontend");
+    // softmax.com forwards a WebSocket upgrade only when it carries a header
+    // or a session cookie, and this client's carries neither: its credential
+    // is the socket's first frame. So for Softmax itself the socket opens on
+    // the API's own host, which serves the same routes.
+    if endpoints.api.trim_end_matches('/') == SOFTMAX_API {
+        return Ok(format!("{SOFTMAX_API_HOST}{path}"));
+    }
+    Ok(endpoints.route(&path).replacen("http", "ws", 1))
 }
 
 impl Aide {
-    /// Makes one request under a fresh id.
-    pub async fn call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
-        self.call_as(&uuid::Uuid::new_v4().to_string(), method, params)
-            .await
-    }
-
-    /// Makes one request under `id`. State-changing requests are idempotent
-    /// by id: sending the same one again returns the first answer, which is
-    /// how an uncertain outcome is recovered.
-    ///
-    /// A request over the relay's message limit is refused here as
-    /// `too_large`: the relay would close the connection on it.
-    pub async fn call_as(&self, id: &str, method: &str, params: Value) -> Result<Value, RpcError> {
-        let frame =
-            json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }).to_string();
-        if frame.len() > self.max_message_bytes {
-            return Err(RpcError::local(
-                "too_large",
-                "That is too large to send to the cogent",
-            ));
+    /// Adds an actuator to the registration. Once connected, this sends
+    /// `hello` again by itself.
+    pub fn actuator(&self, actuator: Actuator) -> Result<ActuatorHandle, AideError> {
+        let mut registry = self.registry.lock().unwrap();
+        let name = &actuator.name;
+        if !name_ok(name) {
+            let message = format!("An actuator's name cannot be {name:?}.");
+            return Err(AideError::new("invalid", message));
         }
-        let (reply, answer) = oneshot::channel();
-        let call = Outgoing::Call {
-            id: id.to_owned(),
-            frame,
-            reply,
-        };
-        let closed = || RpcError::local("closed", "The connection to the cogent closed");
-        self.tx.send(call).map_err(|_| closed())?;
-        match tokio::time::timeout(CALL_TIMEOUT, answer).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err(closed()),
-            Err(_) => Err(RpcError::local(
-                "timeout",
-                "The cogent didn't answer in time",
-            )),
+        if registry.run_of(name).is_some() {
+            let message = format!("There is already an actuator named {name}.");
+            return Err(AideError::new("invalid", message));
         }
-    }
-
-    /// Answers a request the workspace made of this frontend.
-    pub fn reply(&self, id: Value, result: Result<Value, RpcError>) {
-        let _ = self.tx.send(Outgoing::Reply { id, result });
-    }
-
-    /// Opens a session, or returns the one `open_id` opened before: the
-    /// request id is the session's identity across restarts.
-    pub async fn session_open(
-        &self,
-        open_id: &str,
-        scope: &Scope,
-        client_id: &str,
-        client_kind: &str,
-    ) -> Result<Value, RpcError> {
-        let params = json!({
-            "scope": scope.to_json(),
-            "client": { "id": client_id, "kind": client_kind },
-        });
-        let mut result = self.call_as(open_id, "session.open", params).await?;
-        Ok(result.get_mut("session").map_or(Value::Null, Value::take))
-    }
-
-    /// Sends one user message. The answer means AIDE took responsibility
-    /// for it, not that the cogent has replied.
-    ///
-    /// Like every request that names a session, a request or a task, it
-    /// carries no scope: AIDE knows the scope from what is named.
-    pub async fn chat_send(
-        &self,
-        request_id: &str,
-        session_id: &str,
-        text: &str,
-        context: Value,
-    ) -> Result<Value, RpcError> {
-        let params = json!({
-            "session_id": session_id,
-            "messages": [{ "role": "user", "content": text }],
-            "context": context,
-        });
-        self.call_as(request_id, "chat.send", params).await
-    }
-
-    /// The session's message records after `after_sequence`, oldest first;
-    /// with `None`, the newest page instead, newest first.
-    pub async fn chat_history(
-        &self,
-        session_id: &str,
-        after_sequence: Option<u64>,
-        limit: u32,
-    ) -> Result<Vec<Value>, RpcError> {
-        let mut params = json!({ "session_id": session_id, "limit": limit });
-        if let Some(after) = after_sequence {
-            params["after_sequence"] = json!(after);
-        }
-        let mut result = self.call("chat.history", params).await?;
-        Ok(match result.get_mut("items").map(Value::take) {
-            Some(Value::Array(items)) => items,
-            _ => Vec::new(),
+        registry.next += 1;
+        let id = registry.next;
+        registry.actuators.push((id, actuator));
+        let _ = self.cmds.send(Cmd::Registered);
+        Ok(ActuatorHandle {
+            id,
+            registry: Arc::downgrade(&self.registry),
+            cmds: self.cmds.clone(),
         })
     }
 
-    /// One request's progress events after the cursor `after`.
-    pub async fn chat_events(
-        &self,
-        session_id: &str,
-        request_id: &str,
-        after: (u64, u64),
-    ) -> Result<Value, RpcError> {
-        let params = json!({
-            "session_id": session_id,
-            "request_id": request_id,
-            "after": { "attempt": after.0, "seq": after.1 },
-        });
-        self.call("chat.events", params).await
+    /// Adds a sensor to the registration. Once connected, this sends `hello`
+    /// again by itself.
+    pub fn sensor(&self, sensor: Sensor) -> Result<SensorHandle, AideError> {
+        let mut registry = self.registry.lock().unwrap();
+        let name = sensor.name.clone();
+        let refused = if !name_ok(&name) {
+            Some(format!("A sensor's name cannot be {name:?}."))
+        } else if registry.sensor(&name).is_some() {
+            Some(format!("There is already a sensor named {name}."))
+        } else if sensor.subscribe.is_none() && sensor.pull.is_none() {
+            Some(format!(
+                "The sensor {name} needs a subscribe part, a pull part or both."
+            ))
+        } else {
+            None
+        };
+        if let Some(message) = refused {
+            return Err(AideError::new("invalid", message));
+        }
+        registry.next += 1;
+        let id = registry.next;
+        registry.sensors.push((id, sensor));
+        let _ = self.cmds.send(Cmd::Registered);
+        Ok(SensorHandle {
+            name,
+            id,
+            registry: Arc::downgrade(&self.registry),
+            cmds: self.cmds.clone(),
+        })
     }
 
-    /// Asks AIDE to stop one chat request. There is no session-level stop.
-    pub async fn chat_cancel(&self, session_id: &str, request_id: &str) -> Result<Value, RpcError> {
-        let params = json!({ "session_id": session_id, "request_id": request_id });
-        self.call("chat.cancel", params).await
+    /// The conversation between the person and their cogent.
+    pub fn chat(&self) -> Chat {
+        self.chat.clone()
     }
 
-    /// Lists `sessions`, `tasks` or `goals` in `scope`.
-    pub async fn state_list(&self, resource: &str, scope: &Scope) -> Result<Value, RpcError> {
-        let params = json!({ "resource": resource, "scope": scope.to_json() });
-        self.call("state.list", params).await
+    /// The link's state now.
+    pub fn connection(&self) -> Connection {
+        self.shared.connection.borrow().clone()
     }
 
-    /// Reads one `sessions`, `tasks`, `goals` or `requests` record. The
-    /// result holds it as `item`, beside the workspace's `epoch`.
-    pub async fn state_get(&self, resource: &str, id: &str) -> Result<Value, RpcError> {
-        let params = json!({ "resource": resource, "id": id });
-        self.call("state.get", params).await
+    /// The link's state, to wait on its changes with.
+    pub fn watch_connection(&self) -> watch::Receiver<Connection> {
+        self.shared.connection.subscribe()
     }
 
-    pub async fn task_cancel(&self, task_id: &str) -> Result<Value, RpcError> {
-        self.call("task.cancel", json!({ "task_id": task_id }))
-            .await
+    /// Connect now instead of after the current pause.
+    pub fn reconnect(&self) {
+        let _ = self.cmds.send(Cmd::Reconnect);
     }
 
-    /// Answers a pending approval: `once` or `deny`.
-    pub async fn approve(
-        &self,
-        session_id: &str,
-        pending_id: &str,
-        allow: bool,
-    ) -> Result<Value, RpcError> {
-        let choice = if allow { "once" } else { "deny" };
-        let response = json!({ "kind": "approval", "choice": choice });
-        self.input_respond(session_id, pending_id, response).await
+    /// Closes the socket and ends the client, and returns when both are
+    /// done. Dropping the `Aide` does the same without waiting.
+    pub async fn close(mut self) {
+        let _ = self.cmds.send(Cmd::Close);
+        if let Some(task) = self.task.take() {
+            let _ = task.await;
+        }
     }
+}
 
-    /// Answers a pending question. The contract deprecates this kind of
-    /// pending input for `clarification.request`, and still has a frontend
-    /// answer one that a runtime sends.
-    pub async fn answer_pending(
-        &self,
-        session_id: &str,
-        pending_id: &str,
-        answer: &str,
-    ) -> Result<Value, RpcError> {
-        let response = json!({ "kind": "clarification", "answer": answer });
-        self.input_respond(session_id, pending_id, response).await
+impl Drop for Aide {
+    fn drop(&mut self) {
+        let _ = self.cmds.send(Cmd::Close);
     }
+}
 
-    async fn input_respond(
-        &self,
-        session_id: &str,
-        pending_id: &str,
-        response: Value,
-    ) -> Result<Value, RpcError> {
-        let params = json!({
-            "session_id": session_id,
-            "request_id": pending_id,
-            "response": response,
-        });
-        self.call("input.respond", params).await
-    }
-
-    /// Answers a `clarification.request` the frontend accepted earlier.
-    /// `scope` is the question's own, as the request gave it.
-    pub async fn clarification_response(
-        &self,
-        question_id: &str,
-        answer: &str,
-        scope: &Value,
-    ) -> Result<Value, RpcError> {
-        let params = json!({
-            "request_id": question_id,
-            "answer": answer,
-            "scope": scope,
-        });
-        self.call("clarification.response", params).await
-    }
-
-    /// Reports a change in the frontend's own state. `data` is whatever the
-    /// frontend and the cogent agree on.
-    pub async fn surface_event(&self, scope: &Scope, data: Value) -> Result<Value, RpcError> {
-        let params = json!({ "scope": scope.to_json(), "data": data });
-        self.call("surface.event", params).await
-    }
-
-    /// Registers the guide to this frontend: what it is, what it does with
-    /// the cogent's messages and what it sends. The cogent is given it in
-    /// every chat sent from this connection afterwards. It replaces the
-    /// `instructions` earlier frontends sent with each `chat.send`, which
-    /// AIDE now ignores.
-    ///
-    /// It holds for this connection while the workspace's backend stays
-    /// bound, so register it before the first `chat.send` and again each
-    /// time `aide.presence` reports the backend present.
-    pub async fn register_client_guide(&self, guide: &str) -> Result<Value, RpcError> {
-        let params = json!({ "data": { "kind": "client_guide", "guide": guide } });
-        self.call("surface.event", params).await
-    }
+/// One request to the cogent on the socket bound now, or on the socket
+/// `epoch` names. The answer is `transport_unavailable` when that socket is
+/// not bound, closes, or brings no answer in time.
+pub(crate) fn request(
+    cmds: &mpsc::UnboundedSender<Cmd>,
+    epoch: Option<u64>,
+    id: String,
+    method: &'static str,
+    params: Value,
+) -> oneshot::Receiver<Result<Value, AideError>> {
+    let (reply, answer) = oneshot::channel();
+    let _ = cmds.send(Cmd::Request {
+        epoch,
+        id,
+        method,
+        params,
+        reply,
+    });
+    answer
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn channels() -> (
-        Pending,
-        mpsc::UnboundedSender<Incoming>,
-        mpsc::UnboundedReceiver<Incoming>,
-    ) {
-        let (tx, rx) = mpsc::unbounded_channel();
-        (HashMap::new(), tx, rx)
-    }
-
-    /// A handle with no socket behind it, and what it would have sent.
-    fn unconnected(max_message_bytes: usize) -> (Aide, mpsc::UnboundedReceiver<Outgoing>) {
-        let (tx, rx) = mpsc::unbounded_channel();
-        let aide = Aide {
-            tx,
-            max_message_bytes,
-        };
-        (aide, rx)
-    }
-
-    /// The method and params of the next request `sent` holds.
-    async fn next_request(sent: &mut mpsc::UnboundedReceiver<Outgoing>) -> (String, Value) {
-        let Some(Outgoing::Call { frame, .. }) = sent.recv().await else {
-            panic!("no request was sent");
-        };
-        let mut frame: Value = serde_json::from_str(&frame).unwrap();
-        let method = frame["method"].as_str().unwrap().to_owned();
-        (method, frame["params"].take())
+    #[test]
+    fn names_are_lowercase_words_of_at_most_64() {
+        for name in ["a", "set_control", "x9", &"a".repeat(64)] {
+            assert!(name_ok(name), "{name}");
+        }
+        for name in ["", "9x", "_x", "Set", "set-control", "é", &"a".repeat(65)] {
+            assert!(!name_ok(name), "{name}");
+        }
     }
 
     #[test]
-    fn the_binding_frame_sets_the_message_limit() {
-        let bound = r#"{"binding":{"frontend_id":"f","version":"1.0.0","max_message_bytes":4096}}"#;
-        assert_eq!(binding_limit(bound), Some(4096));
+    fn the_socket_opens_under_the_api_and_for_softmax_on_the_apis_own_host() {
+        let at = |api: &str| {
+            let endpoints = Endpoints {
+                site: "https://softmax.com".into(),
+                api: api.into(),
+            };
+            socket_url(&endpoints, "ws_1")
+        };
         assert_eq!(
-            binding_limit(r#"{"binding":{"frontend_id":"f"}}"#),
-            Some(DEFAULT_MAX_MESSAGE_BYTES)
+            at("https://softmax.com/api/observatory").unwrap(),
+            "wss://softmax-api.softmax.com/v2/workspaces/ws_1/aide/2/frontend"
         );
         assert_eq!(
-            binding_limit(r#"{"jsonrpc":"2.0","method":"aide.presence"}"#),
-            None
-        );
-        assert_eq!(binding_limit("not json"), None);
-    }
-
-    #[tokio::test]
-    async fn a_request_over_the_message_limit_is_refused_and_not_sent() {
-        let (aide, mut sent) = unconnected(200);
-        let error = aide
-            .chat_send("r", "s", &"x".repeat(300), json!({}))
-            .await
-            .unwrap_err();
-        assert!(error.is("too_large"));
-        assert!(sent.try_recv().is_err());
-    }
-
-    #[tokio::test]
-    async fn requests_that_name_a_session_carry_no_scope_and_no_instructions() {
-        let (aide, mut sent) = unconnected(DEFAULT_MAX_MESSAGE_BYTES);
-        let calls = tokio::spawn(async move {
-            let _ = tokio::join!(
-                aide.chat_send("r", "s", "hi", json!({ "client": "c" })),
-                aide.chat_history("s", Some(4), 50),
-                aide.chat_cancel("s", "r"),
-                aide.approve("s", "p", true),
-                aide.state_get("sessions", "s"),
-            );
-        });
-        assert_eq!(
-            next_request(&mut sent).await,
-            (
-                "chat.send".into(),
-                json!({
-                    "session_id": "s",
-                    "messages": [{ "role": "user", "content": "hi" }],
-                    "context": { "client": "c" },
-                })
-            )
+            at("http://127.0.0.1:8787/").unwrap(),
+            "ws://127.0.0.1:8787/v2/workspaces/ws_1/aide/2/frontend"
         );
         assert_eq!(
-            next_request(&mut sent).await,
-            (
-                "chat.history".into(),
-                json!({ "session_id": "s", "limit": 50, "after_sequence": 4 })
-            )
+            at("https://staging.example/api/observatory").unwrap(),
+            "wss://staging.example/api/observatory/v2/workspaces/ws_1/aide/2/frontend"
         );
-        assert_eq!(
-            next_request(&mut sent).await,
-            (
-                "chat.cancel".into(),
-                json!({ "session_id": "s", "request_id": "r" })
-            )
-        );
-        assert_eq!(
-            next_request(&mut sent).await,
-            (
-                "input.respond".into(),
-                json!({
-                    "session_id": "s",
-                    "request_id": "p",
-                    "response": { "kind": "approval", "choice": "once" },
-                })
-            )
-        );
-        assert_eq!(
-            next_request(&mut sent).await,
-            (
-                "state.get".into(),
-                json!({ "resource": "sessions", "id": "s" })
-            )
-        );
-        calls.abort();
-    }
-
-    #[tokio::test]
-    async fn the_client_guide_is_a_surface_event_with_no_scope() {
-        let (aide, mut sent) = unconnected(DEFAULT_MAX_MESSAGE_BYTES);
-        let call = tokio::spawn(async move { aide.register_client_guide("About me.").await });
-        assert_eq!(
-            next_request(&mut sent).await,
-            (
-                "surface.event".into(),
-                json!({ "data": { "kind": "client_guide", "guide": "About me." } })
-            )
-        );
-        call.abort();
+        let endpoints = Endpoints {
+            site: String::new(),
+            api: "http://127.0.0.1:8787".into(),
+        };
+        assert!(socket_url(&endpoints, "../ws").is_err_and(|error| error.is("invalid")));
     }
 
     #[test]
-    fn a_refusal_to_start_model_work_says_why_and_until_when() {
+    fn a_refusal_keeps_its_kind_and_the_rest_of_its_data() {
         let refused = json!({
             "code": -32000,
-            "message": "Model work cannot start now.",
-            "data": {
-                "code": "inference_unavailable",
-                "reason": "budget_exhausted",
-                "until": "2026-12-01T00:00:00Z",
-            },
+            "message": "The cogent cannot think now.",
+            "data": { "code": "inference_unavailable", "reason": "budget_exhausted", "until": "2026-12-05T00:00:00Z" },
         });
-        let error = RpcError::from_json(&refused);
+        let error = AideError::from_answer(&refused);
         assert!(error.is("inference_unavailable"));
-        assert_eq!(error.reason.as_deref(), Some("budget_exhausted"));
-        assert_eq!(error.until.as_deref(), Some("2026-12-01T00:00:00Z"));
+        assert_eq!(error.message, "The cogent cannot think now.");
+        assert_eq!(error.text("reason"), Some("budget_exhausted"));
+        assert_eq!(error.text("until"), Some("2026-12-05T00:00:00Z"));
+        assert!(!error.data.contains_key("code"));
 
-        let renewing = json!({
-            "code": -32000,
-            "message": "Model work cannot start now.",
-            "data": { "code": "inference_unavailable", "reason": null, "until": null },
-        });
-        let error = RpcError::from_json(&renewing);
-        assert_eq!((error.reason, error.until), (None, None));
+        let unknown = AideError::from_answer(&json!({ "code": -32601, "message": "No." }));
+        assert!(unknown.is("unsupported"));
+        assert!(AideError::from_answer(&json!({})).is("failed"));
     }
 
     #[test]
-    fn scopes_are_written_as_the_contract_has_them() {
+    fn a_registration_lists_each_part_a_sensor_has() {
+        let mut registry = Registry::default();
+        let both = Sensor::new("board", "A board.")
+            .value(json!({ "type": "object" }))
+            .state(Duration::from_millis(250), || json!({}))
+            .pull(|_| async { Ok(Value::Null) })
+            .pull_args(json!({ "type": "object" }));
+        let events = Sensor::new("clicks", "Clicks.").events(Duration::from_secs(1));
+        let pulled = Sensor::new("document", "A document.").pull(|_| async { Ok(Value::Null) });
+        registry.sensors = vec![(1, both), (2, events), (3, pulled)];
+        let echo = Actuator::new("echo", "Returns its arguments.", |args| async { Ok(args) })
+            .args(json!({ "type": "object" }));
+        registry.actuators = vec![(4, echo)];
+        let (sensors, actuators) = registry.listed();
         assert_eq!(
-            Scope::Workspace.to_json(),
-            json!({ "scope": "workspace", "coworld": null, "league": null })
+            sensors,
+            [
+                json!({
+                    "name": "board", "description": "A board.",
+                    "subscribe": { "reports": "state", "min_interval_ms": 250 },
+                    "pull": { "args": { "type": "object" } },
+                    "value": { "type": "object" },
+                }),
+                json!({
+                    "name": "clicks", "description": "Clicks.",
+                    "subscribe": { "reports": "events", "min_interval_ms": 1000 },
+                }),
+                json!({ "name": "document", "description": "A document.", "pull": {} }),
+            ]
         );
-        let coworld = Scope::Coworld {
-            coworld: "cow_1".into(),
-            league: "lg_1".into(),
-        };
         assert_eq!(
-            coworld.to_json(),
-            json!({ "scope": "coworld", "coworld": "cow_1", "league": "lg_1" })
-        );
-    }
-
-    #[test]
-    fn an_answer_reaches_the_caller_waiting_on_its_id() {
-        let (mut pending, events, mut incoming) = channels();
-        let (reply, mut answer) = oneshot::channel();
-        pending.insert("a".into(), reply);
-        route(
-            r#"{"jsonrpc":"2.0","id":"a","result":{"ok":1}}"#,
-            &mut pending,
-            &events,
-        );
-        assert_eq!(answer.try_recv().unwrap().unwrap(), json!({ "ok": 1 }));
-        assert!(pending.is_empty());
-        assert!(incoming.try_recv().is_err());
-    }
-
-    #[test]
-    fn a_refusal_carries_its_kind_and_retry_delay() {
-        let (mut pending, events, _incoming) = channels();
-        let (reply, mut answer) = oneshot::channel();
-        pending.insert("a".into(), reply);
-        let frame = r#"{"jsonrpc":"2.0","id":"a","error":{"code":-32000,"message":"Workspace application backend is reconnecting","data":{"retry_after_ms":1000,"code":"starting","outcome":"not_delivered"}}}"#;
-        route(frame, &mut pending, &events);
-        let error = answer.try_recv().unwrap().unwrap_err();
-        assert!(error.is("starting"));
-        assert_eq!(error.retry_after_ms, Some(1000));
-    }
-
-    #[test]
-    fn notifications_and_requests_go_to_the_owner() {
-        let (mut pending, events, mut incoming) = channels();
-        route(
-            r#"{"jsonrpc":"2.0","method":"aide.presence","params":{"present":true}}"#,
-            &mut pending,
-            &events,
-        );
-        route(
-            r#"{"jsonrpc":"2.0","id":"q","method":"clarification.request","params":{"prompt":"?"}}"#,
-            &mut pending,
-            &events,
-        );
-        route("not json", &mut pending, &events);
-        assert!(matches!(
-            incoming.try_recv().unwrap(),
-            Incoming::Notification { method, .. } if method == "aide.presence"
-        ));
-        assert!(matches!(
-            incoming.try_recv().unwrap(),
-            Incoming::Request { method, id, .. } if method == "clarification.request" && id == json!("q")
-        ));
-        assert!(incoming.try_recv().is_err());
-    }
-
-    #[test]
-    fn a_refusal_of_the_workspaces_request_names_its_kind() {
-        assert_eq!(
-            RpcError::unsupported("browser.act").to_json(),
-            json!({
-                "code": -32000,
-                "message": "This client doesn't support browser.act.",
-                "data": { "code": "unsupported" },
-            })
+            actuators,
+            [
+                json!({ "name": "echo", "description": "Returns its arguments.", "args": { "type": "object" } })
+            ]
         );
     }
 }
