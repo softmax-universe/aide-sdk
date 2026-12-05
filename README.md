@@ -40,7 +40,7 @@ import { connectAide } from '@softmax-universe/aide'
 const lifetime = new AbortController()
 const aide = connectAide({
   // Asked before every connection, the first and each one after a loss.
-  prepareUrl: () => `wss://softmax-api.softmax.com/v2/workspaces/${workspaceId}/aide/2/frontend`,
+  prepareUrl: () => `wss://softmax.com/api/observatory/v2/workspaces/${workspaceId}/aide/2/frontend`,
   credential: () => softmaxCredential(),
   app: { id: 'lmms', name: 'LMMS', version: '1.3.0', kind: 'native' },
   coworld: { id: 'cow_…', league: 'league_…' }, // only for an app that is a coworld's client
@@ -360,10 +360,8 @@ let endpoints = Endpoints { site: String::new(), api: "http://127.0.0.1:8787".in
 let aide = aide::connect(&endpoints, "ws_local", || Some("any-credential".into()), options)?;
 ```
 
-For Softmax's own API (`https://softmax.com/api/observatory`, the default) the socket opens on the API's own
-host, `wss://softmax-api.softmax.com/v2/workspaces/…`, because softmax.com forwards a WebSocket upgrade only when
-it carries a header or a session cookie, and this client's carries neither: its credential is the socket's first
-frame. The sign-in and the workspace lookup still go through softmax.com.
+With the default API, `https://softmax.com/api/observatory`, that is
+`wss://softmax.com/api/observatory/v2/workspaces/…`.
 
 The crate began as an extraction from [pomme-softmax at 3f5514e](https://github.com/softmax-universe/pomme-softmax/tree/3f5514ec733b7e4f0e6ca62b1bf2ba1a48d6de71/pomme-softmax),
 as a client of AIDE 1.0.0, and was rewritten for AIDE 2 in 0.2.0; nothing of the earlier interface remains
@@ -460,9 +458,7 @@ sends it as the socket's first frame, `{"auth":{"token":"..."}}`, and nothing el
 and no URL carries it. Without a credential, or with one Softmax refused, `connection.error` is `unauthorized` and
 the link asks again later, so a `softmax login` run meanwhile is picked up. The link looks up the account's
 workspace, resumes it when it is stopped, and looks it up again after a loss. It does not create a workspace for
-an account without one. For Softmax itself the socket opens on the API's own host, `softmax-api.softmax.com`,
-because softmax.com forwards a WebSocket upgrade only when it carries a header or a session cookie; the lookup
-still goes through the server `softmax login` names.
+an account without one. The socket opens on the same server as the lookup, under `/observatory`.
 
 **A stand-in relay.** Give a server and a workspace id and nothing is looked up. A server that is a WebSocket
 address is the relay itself: the socket opens at `<server>/v2/workspaces/<id>/aide/2/frontend`. In code that is

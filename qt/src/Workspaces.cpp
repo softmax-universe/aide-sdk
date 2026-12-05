@@ -132,7 +132,7 @@ QUrl socketUrl(const QString& server, const QString& workspaceId, const QString&
 	if (!usableSegment(workspaceId)) { return {}; }
 	QString base = relay;
 	while (base.endsWith(QLatin1Char('/'))) { base.chop(1); }
-	if (base.isEmpty()) { base = server == DefaultServer ? DefaultApiHost : server + QStringLiteral("/observatory"); }
+	if (base.isEmpty()) { base = server + QStringLiteral("/observatory"); }
 	// http becomes ws and https becomes wss.
 	if (base.startsWith(QLatin1String("http://")) || base.startsWith(QLatin1String("https://")))
 	{

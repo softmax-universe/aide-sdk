@@ -116,10 +116,9 @@ block readingAWorkspace:
   doAssert not workspaceOf(200, record("ready")).get.stopped
   doAssert resumeUrl("https://softmax.example/api", found) ==
     "https://softmax.example/api/observatory/v2/cogents/ply_1/hermes/lifecycle"
-  # The socket opens on the API's own host for Softmax itself, because
-  # softmax.com forwards only an upgrade that carries a credential.
+  # The socket opens on the server it was given, Softmax itself included.
   doAssert socketUrl(DefaultServer, found.id) ==
-    "wss://softmax-api.softmax.com/v2/workspaces/" & found.id &
+    "wss://softmax.com/api/observatory/v2/workspaces/" & found.id &
       "/aide/2/frontend"
   doAssert socketUrl("http://127.0.0.1:8787/api", found.id) ==
     "ws://127.0.0.1:8787/api/observatory/v2/workspaces/" & found.id &

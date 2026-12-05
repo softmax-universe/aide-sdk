@@ -25,10 +25,6 @@ pub use chat::{Chat, ChatError, ChatEvent, ChatSnapshot, ChatState, Message, Rec
 use crate::Endpoints;
 use link::Cmd;
 
-/// Softmax's API as softmax.com serves it, and the API's own host, where
-/// a socket that carries no header can be opened.
-const SOFTMAX_API: &str = "https://softmax.com/api/observatory";
-const SOFTMAX_API_HOST: &str = "wss://softmax-api.softmax.com";
 /// The guide's limit, from the protocol.
 const GUIDE_LIMIT_BYTES: usize = 32 * 1024;
 /// How many events a sensor holds between two pushes unless it says.
@@ -517,8 +513,7 @@ pub struct Aide {
 /// connection has got. Call it on a Tokio runtime.
 ///
 /// The socket is `<endpoints.api>/v2/workspaces/<workspace_id>/aide/2/frontend`
-/// (`ws:` for an `http:` API; for Softmax's own API, on its host
-/// `softmax-api.softmax.com`). Nothing else is contacted, so `endpoints` and
+/// (`ws:` for an `http:` API). Nothing else is contacted, so `endpoints` and
 /// a workspace id are all a local stand-in relay needs.
 ///
 /// `credential` is asked before every connection, the first and each one
@@ -586,13 +581,6 @@ fn socket_url(endpoints: &Endpoints, workspace_id: &str) -> Result<String, AideE
     let workspace = crate::id_segment(workspace_id)
         .map_err(|_| AideError::new("invalid", "That is not a workspace id."))?;
     let path = format!("/v2/workspaces/{workspace}/aide/2/frontend");
-    // softmax.com forwards a WebSocket upgrade only when it carries a header
-    // or a session cookie, and this client's carries neither: its credential
-    // is the socket's first frame. So for Softmax itself the socket opens on
-    // the API's own host, which serves the same routes.
-    if endpoints.api.trim_end_matches('/') == SOFTMAX_API {
-        return Ok(format!("{SOFTMAX_API_HOST}{path}"));
-    }
     Ok(endpoints.route(&path).replacen("http", "ws", 1))
 }
 
@@ -724,7 +712,7 @@ mod tests {
     }
 
     #[test]
-    fn the_socket_opens_under_the_api_and_for_softmax_on_the_apis_own_host() {
+    fn the_socket_opens_under_the_api() {
         let at = |api: &str| {
             let endpoints = Endpoints {
                 site: "https://softmax.com".into(),
@@ -734,7 +722,7 @@ mod tests {
         };
         assert_eq!(
             at("https://softmax.com/api/observatory").unwrap(),
-            "wss://softmax-api.softmax.com/v2/workspaces/ws_1/aide/2/frontend"
+            "wss://softmax.com/api/observatory/v2/workspaces/ws_1/aide/2/frontend"
         );
         assert_eq!(
             at("http://127.0.0.1:8787/").unwrap(),
