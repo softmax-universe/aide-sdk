@@ -368,8 +368,7 @@ frame. The sign-in and the workspace lookup still go through softmax.com.
 The crate began as an extraction from [pomme-softmax at 3f5514e](https://github.com/softmax-universe/pomme-softmax/tree/3f5514ec733b7e4f0e6ca62b1bf2ba1a48d6de71/pomme-softmax),
 as a client of AIDE 1.0.0, and was rewritten for AIDE 2 in 0.2.0; nothing of the earlier interface remains
 (`Aide::call`, `Incoming`, `RpcError`, `Scope`, sessions, state, tasks, approvals, clarification calls,
-`surface_event`, `register_client_guide`). Files in `rust/` retain the source crate's
-[GPL-3.0-or-later license](rust/LICENSE). They are excluded from the npm package.
+`surface_event`, `register_client_guide`). Files in `rust/` are excluded from the npm package.
 
 ## Native Nim client
 
@@ -490,7 +489,7 @@ socket needs no request header from windy. Two things windy does not do yet, on 
 A link does not ping: it learns of a lost connection when the socket closes or a request gets no answer. windy's
 native TLS verifies a certificate's chain but not that it belongs to the host asked for. Until windy checks that,
 the credential is exposed to anyone who can both intercept the connection and present a certificate a public
-authority issued them for another name. Files in `nim/` are under the [MIT License](LICENSE).
+authority issued them for another name.
 
 ## Native Qt client
 
@@ -684,5 +683,4 @@ and the script.
 ## Origin and publication
 
 The TypeScript client was first extracted from `softmax-universe/softmax` revision `c1aca35df0`, as a client of
-AIDE 1.0.0, and rewritten for AIDE 2 in 0.5.0. Softmax licenses the TypeScript SDK implementation under the
-[MIT License](LICENSE).
+AIDE 1.0.0, and rewritten for AIDE 2 in 0.5.0.

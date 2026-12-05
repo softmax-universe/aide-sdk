@@ -2,7 +2,6 @@
 name = "softmax-aide"
 version = "0.2.0"
 edition = "2024"
-license = "GPL-3.0-or-later"
 description = "Native client for AIDE 2, with Softmax sign-in and workspace access"
 repository = "https://github.com/softmax-universe/aide-sdk"
 publish = false

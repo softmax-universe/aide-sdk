@@ -3,11 +3,9 @@
   "version": "0.5.0",
   "type": "module",
   "description": "TypeScript client for AIDE 2: an app's link to its person's Softmax cogent",
-  "license": "MIT",
   "files": [
     "dist",
-    "README.md",
-    "LICENSE"
+    "README.md"
   ],
   "exports": {
     ".": {

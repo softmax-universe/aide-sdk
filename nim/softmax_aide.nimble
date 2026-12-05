@@ -1,7 +1,6 @@
 version     = "0.2.0"
 author      = "Softmax"
 description = "Nim client for AIDE 2: an app's link to its person's Softmax cogent"
-license     = "MIT"
 
 srcDir = "src"
 
