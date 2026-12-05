@@ -18,10 +18,11 @@ export class AideError extends Error {
      */
     readonly kind: string,
     message: string,
-    /** The error's `data` besides its kind, such as `retry_after_ms`, `reason` or `until`. */
-    readonly data?: Readonly<Record<string, unknown>>,
-    /** The HTTP status, for a failure of the workspace client. */
-    readonly status?: number
+    /**
+     * The error's `data` besides its kind, such as `retry_after_ms`, `reason` or `until`; for a failure of the
+     * workspace client, the HTTP `status` and the response's `detail`.
+     */
+    readonly data?: Readonly<Record<string, unknown>>
   ) {
     super(message)
   }
@@ -174,7 +175,10 @@ export interface AideChatState {
 export interface AideChat {
   /** The thread this connection is in, once the cogent has said. */
   readonly thread: string | undefined
-  /** The thread's messages in order. A new array each time it changes. */
+  /**
+   * The thread's messages in order: its newest 200 when the thread is first read, everything after them as it
+   * arrives, and what `earlier()` loaded before them. A new array each time it changes.
+   */
   readonly messages: readonly AideMessage[]
   /** Messages sent here that the cogent has not taken, oldest first. A new array each time it changes. */
   readonly pending: readonly AidePendingMessage[]
@@ -191,7 +195,15 @@ export interface AideChat {
   retry(id: string): Promise<{ thread: string; seq: number }>
   /** Drops a message from `pending`. */
   discard(id: string): void
-  /** Each message as it joins `messages`, the person's own included. Returns how to stop listening. */
+  /**
+   * Loads the page of up to 200 messages before the oldest one held, for when the person scrolls back. Resolves
+   * to whether still earlier ones remain, and rejects when the cogent cannot be asked now.
+   */
+  earlier(): Promise<boolean>
+  /**
+   * Each message as it joins the end of `messages`, the person's own included; not those `earlier()` loads.
+   * Returns how to stop listening.
+   */
   onMessage(listener: (message: AideMessage) => void): () => void
   /** Called whenever `thread`, `messages`, `pending` or `state` changed. Returns how to stop listening. */
   onChange(listener: () => void): () => void
@@ -240,6 +252,8 @@ const startingRetryMs = 2000
 const refusalKinds: ReadonlySet<string> = new Set(['not_found', 'invalid', 'failed', 'forbidden', 'busy', 'too_large'])
 /** How many answered `act` ids a connection remembers, so that a repeated id is never run twice. */
 const rememberedActs = 256
+/** The most messages one `chat.history` answer carries, and how many of a thread's newest a first read takes. */
+const historyPage = 200
 
 const isObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -294,11 +308,9 @@ function thrownText(id: string | number, thrown: unknown) {
   return refusalText(id, kind, message, isObject(carried.data) ? carried.data : undefined)
 }
 
-type SensorRecord = { definition: AideSensor }
-
 /** One sensor's subscription on one connection. */
 interface Subscription {
-  sensor: SensorRecord
+  sensor: AideSensor
   intervalMs: number
   /** The `seq` of the last push; the first is 1. */
   seq: number
@@ -332,18 +344,16 @@ class Socket {
   code: number | undefined
   /** What the relay last said of the cogent; undefined until it has said. */
   present: boolean | undefined
-  /** Aborted, and replaced, each time presence turns true. */
+  /** Aborted, and replaced, each time the relay announces the cogent after its first word on presence. */
   presenceTurn = new AbortController()
   private readonly end = new AbortController()
+  /** Aborted when the socket has closed. */
   readonly ended = this.end.signal
-  private readonly closing = resolvers<void>()
-  readonly closed = this.closing.promise
   readonly subscriptions = new Map<string, Subscription>()
   /** The answer to each `act` id of this connection, or null while it runs. */
   readonly acts = new Map<string | number, string | null>()
-  /** The newest `hello` of this connection. */
-  hello: { id: string; text: string; answered: boolean } | undefined
-  helloRun = 0
+  /** This connection's newest `hello`, until it is answered. */
+  hello: { id: string; text: string } | undefined
 
   constructor(url: string, token: string, createWebSocket: AideWebSocketFactory, on: SocketEvents) {
     this.socket = createWebSocket(url, subprotocol)
@@ -381,9 +391,8 @@ class Socket {
     this.socket.addEventListener('close', (event) => {
       this.open = false
       this.code = event.code
-      this.end.abort()
       for (const { settle } of [...this.waiting.values()]) settle(undefined)
-      this.closing.resolve()
+      this.end.abort()
     })
   }
 
@@ -393,9 +402,7 @@ class Socket {
 
   /** Whether a frame of this text is one the relay carries. */
   fits(text: string) {
-    // A UTF-16 unit is at most three UTF-8 bytes and at least one, so most frames need no encoding to measure.
-    if (text.length * 3 <= this.maxMessageBytes) return true
-    return text.length <= this.maxMessageBytes && encoder.encode(text).length <= this.maxMessageBytes
+    return encoder.encode(text).length <= this.maxMessageBytes
   }
 
   /** Sends a frame that fits. A socket on its way down takes nothing; its close is what the caller hears of. */
@@ -442,7 +449,7 @@ interface Link {
   /** `method` under `id` on every delivery, until it is answered or refused. */
   call(method: string, params: object, id: string, signal: AbortSignal): Promise<unknown>
   /** `method` once, on the socket bound now. */
-  ask(method: string, params: object, socket?: Socket): Promise<unknown>
+  ask(method: string, params: object): Promise<unknown>
   report(error: unknown): void
 }
 
@@ -466,6 +473,21 @@ const isMessage = (value: unknown): value is AideMessage =>
   typeof value.role === 'string' &&
   typeof value.text === 'string'
 
+/**
+ * The messages of a `chat.history` answer whose `seq` rises from above `after` to below `before`. An answer for
+ * another thread than `thread`, which the client left while it waited, is no page at all.
+ */
+function pageOf(result: unknown, thread: string | undefined, after: number, before = Infinity) {
+  const page = isObject(result) ? result : {}
+  if (page.thread !== thread) return undefined
+  const messages: AideMessage[] = []
+  for (const message of Array.isArray(page.messages) ? page.messages : []) {
+    if (isMessage(message) && message.seq > (messages.at(-1)?.seq ?? after) && message.seq < before)
+      messages.push(message)
+  }
+  return { messages, more: page.more === true, busy: page.busy }
+}
+
 /** The relay could not carry the request, or no answer came: the same request, under its id, may be tried again. */
 const retryable = (error: AideError) => error.kind === 'transport_unavailable' || error.kind === 'unavailable'
 
@@ -477,17 +499,16 @@ class Chat implements AideChat {
   messages: readonly AideMessage[] = []
   pending: readonly AidePendingMessage[] = []
   state: AideChatState = { busy: false }
+  /** The `seq` after which the history is read next: the newest message held, or where a first read starts. */
   private lastSeq = 0
-  /** Pushed messages past a gap, until the history fills it. */
-  private readonly ahead = new Map<number, AideMessage>()
-  private reading: Socket | undefined
+  private reading = false
   private readAgain = false
   /** Messages are delivered one at a time, in the order they were sent. */
   private tail: Promise<void> = Promise.resolve()
   private readonly aborts = new Map<string, AbortController>()
   private readonly messageListeners = new Set<(message: AideMessage) => void>()
   private readonly changeListeners = new Set<() => void>()
-  private readonly prefix: string | undefined
+  private readonly prefix: string
 
   constructor(
     private readonly link: Link,
@@ -497,7 +518,7 @@ class Chat implements AideChat {
   ) {
     // Under the workspace's own prefix, so a reset forgets them with everything else kept for it. The segment
     // differs from 0.4's `aide-outbox`, whose AIDE 1.0.0 entries this client never reads.
-    this.prefix = outbox && `ide:${outbox.workspaceId}:aide2-outbox:`
+    this.prefix = `ide:${outbox?.workspaceId}:aide2-outbox:`
     for (const entry of this.stored()) {
       this.pending = [...this.pending, entry]
       if (!entry.error) this.deliver(entry.id).catch(() => {})
@@ -507,7 +528,7 @@ class Chat implements AideChat {
   /** What an earlier run of this app left unsent, oldest first. */
   private stored() {
     const found: AidePendingMessage[] = []
-    if (!this.outbox || !this.prefix) return found
+    if (!this.outbox) return found
     const { storage } = this.outbox
     for (let index = 0; index < storage.length; index++) {
       const key = storage.key(index)
@@ -533,7 +554,7 @@ class Chat implements AideChat {
   }
 
   private store(entry: AidePendingMessage) {
-    if (!this.outbox || !this.prefix) return
+    if (!this.outbox) return
     const saved: Stored = {
       app: this.app,
       coworld: this.coworld,
@@ -554,7 +575,7 @@ class Chat implements AideChat {
 
   private unstore(id: string) {
     try {
-      if (this.outbox && this.prefix) this.outbox.storage.removeItem(this.prefix + id)
+      this.outbox?.storage.removeItem(this.prefix + id)
     } catch (error) {
       this.link.report(error)
     }
@@ -594,21 +615,6 @@ class Chat implements AideChat {
     this.changed()
   }
 
-  /** Takes pushed messages that now follow the last one; with `all`, those past a gap the history did not fill. */
-  private drain(all: boolean) {
-    const added: AideMessage[] = []
-    let last = this.lastSeq
-    for (const seq of [...this.ahead.keys()].sort((a, b) => a - b)) {
-      if (seq <= last) this.ahead.delete(seq)
-      else if (seq === last + 1 || all) {
-        added.push(this.ahead.get(seq)!)
-        this.ahead.delete(seq)
-        last = seq
-      } else break
-    }
-    this.append(added)
-  }
-
   private setBusy(busy: unknown) {
     if (typeof busy !== 'boolean' || busy === this.state.busy) return
     this.state = busy ? { ...this.state, busy } : { busy, ...(this.state.error && { error: this.state.error }) }
@@ -616,62 +622,51 @@ class Chat implements AideChat {
   }
 
   /** The cogent answered a `hello`: the thread it chose, and whatever was said while this app was away. */
-  greeted(socket: Socket, chat: Record<string, unknown>) {
+  greeted(chat: Record<string, unknown>) {
     const thread = typeof chat.thread === 'string' ? chat.thread : undefined
     if (thread !== this.thread) {
       this.thread = thread
       this.messages = []
-      this.lastSeq = 0
-      this.ahead.clear()
       this.changed()
     }
+    // A thread not read yet is read from its newest page on; `earlier()` loads what came before.
+    const newest = typeof chat.last_seq === 'number' ? chat.last_seq : 0
+    if (!this.messages.length) this.lastSeq = Math.max(0, newest - historyPage)
     this.setBusy(chat.busy)
-    void this.catchUp(socket)
+    void this.catchUp()
   }
 
-  /** Reads the history after the last message held, page by page. */
-  private async catchUp(socket: Socket) {
-    if (this.reading === socket) {
+  /** Reads the history after `lastSeq`, page by page. */
+  private async catchUp() {
+    if (this.reading) {
       this.readAgain = true
       return
     }
-    this.reading = socket
+    this.reading = true
     try {
       for (;;) {
         this.readAgain = false
-        const result = await this.link.ask('chat.history', { after_seq: this.lastSeq }, socket)
-        if (this.reading !== socket) return
-        const page = isObject(result) ? result : {}
-        const listed = Array.isArray(page.messages) ? page.messages.filter(isMessage) : []
-        const added: AideMessage[] = []
-        for (const message of listed) {
-          if (message.seq > (added.at(-1)?.seq ?? this.lastSeq)) added.push(message)
-        }
-        this.append(added)
-        this.setBusy(page.busy)
-        this.drain(false)
-        if (!(page.more === true && added.length) && !this.readAgain) break
+        const result = await this.link.ask('chat.history', { after_seq: this.lastSeq })
+        const page = pageOf(result, this.thread, this.lastSeq)
+        this.append(page?.messages ?? [])
+        this.setBusy(page?.busy)
+        if (!(page?.more && page.messages.length) && !this.readAgain) break
       }
-      // The history is the record: what it did not list between here and a pushed message does not exist.
-      this.drain(true)
     } catch {
       // The next `hello`, or the next skipped `seq`, reads it again.
     } finally {
-      if (this.reading === socket) this.reading = undefined
+      this.reading = false
     }
   }
 
-  notified(socket: Socket, method: string, params: Record<string, unknown>) {
-    if (typeof params.thread === 'string' && this.thread !== undefined && params.thread !== this.thread) return
+  notified(method: string, params: Record<string, unknown>) {
+    if (params.thread !== this.thread) return
     if (method === 'chat.message') {
       const { message } = params
       if (!isMessage(message) || message.seq <= this.lastSeq) return
-      if (message.seq === this.lastSeq + 1) {
-        this.append([message])
-        return this.drain(false)
-      }
-      this.ahead.set(message.seq, message)
-      void this.catchUp(socket)
+      // A skipped `seq` is a push that was missed. The history has it, and this message after it.
+      if (message.seq === this.lastSeq + 1) this.append([message])
+      else void this.catchUp()
     } else if (method === 'chat.state') {
       const { activity, error } = params
       this.state = {
@@ -689,9 +684,20 @@ class Chat implements AideChat {
     }
   }
 
-  /** The socket closed: a history read on it will never be answered in time to matter. */
-  lost(socket: Socket) {
-    if (this.reading === socket) this.reading = undefined
+  async earlier() {
+    const oldest = this.messages[0]?.seq ?? 1
+    if (oldest <= 1) return false
+    const after = Math.max(0, oldest - 1 - historyPage)
+    const result = await this.link.ask('chat.history', { after_seq: after, limit: oldest - 1 - after })
+    const page = pageOf(result, this.thread, after, oldest)
+    // Unless the list was replaced or extended backwards meanwhile, the page goes in front of it.
+    if (page && this.messages[0]?.seq === oldest) {
+      // Nothing where messages should be means there is nothing to scroll back to.
+      if (!page.messages.length) return false
+      this.messages = page.messages.concat(this.messages)
+      this.changed()
+    }
+    return (this.messages[0]?.seq ?? 1) > 1
   }
 
   private deliver(id: string): Promise<Receipt> {
@@ -780,13 +786,13 @@ class Chat implements AideChat {
 }
 
 /** An app's link to its person's cogent. Made by `connectAide`. */
-export class Aide {
+class Aide {
   readonly chat: AideChat
   /** Resolves when the lifetime has ended and the socket is closed. It never rejects: see `connection.error`. */
   readonly closed: Promise<void>
   private readonly talk: Chat
   private readonly signal: AbortSignal
-  private readonly sensors = new Map<string, SensorRecord>()
+  private readonly sensors = new Map<string, AideSensor>()
   private readonly actuators = new Map<string, AideActuator>()
   private state: AideConnection = { socket: 'connecting', present: false, ready: false }
   private readonly connectionListeners = new Set<(connection: AideConnection) => void>()
@@ -794,10 +800,10 @@ export class Aide {
   private socket: Socket | undefined
   /** Settles with the next bound socket; replaced when that socket closes. */
   private next = resolvers<Socket>()
-  private skipWait: (() => void) | undefined
+  /** Aborted to cut a backoff short. */
+  private wake = new AbortController()
   private helloQueued = false
 
-  /** @internal Use `connectAide`. */
   constructor(private readonly options: AideOptions) {
     const { app, coworld, guide, signal } = options
     if (typeof app?.id !== 'string' || !app.id) throw new AideError('invalid', 'An app needs an id.')
@@ -810,7 +816,7 @@ export class Aide {
       {
         signal,
         call: (method, params, id, until) => this.call(method, params, id, until),
-        ask: (method, params, socket) => this.ask(method, params, socket),
+        ask: (method, params) => this.ask(method, params),
         report: (error) => this.report(error),
       },
       app.id,
@@ -834,7 +840,7 @@ export class Aide {
 
   /** Connect now instead of after the current backoff. */
   reconnect() {
-    this.skipWait?.()
+    this.wake.abort()
   }
 
   /** Adds an actuator to the registration. After connection this sends `hello` again. */
@@ -862,12 +868,11 @@ export class Aide {
       throw new AideError('invalid', `The sensor ${name} needs a subscribe part, a pull part or both.`)
     if (subscribe && !(subscribe.minIntervalMs >= 0))
       throw new AideError('invalid', `The sensor ${name} needs a minIntervalMs of zero or more.`)
-    const record: SensorRecord = { definition }
-    this.sensors.set(name, record)
+    this.sensors.set(name, definition)
     this.registrationChanged()
     const subscription = () => {
       const held = this.socket?.subscriptions.get(name)
-      return held?.sensor === record ? held : undefined
+      return held?.sensor === definition ? held : undefined
     }
     return {
       changed: () => {
@@ -892,7 +897,7 @@ export class Aide {
         this.schedule(this.socket!, held)
       },
       remove: () => {
-        if (this.sensors.get(name) !== record) return
+        if (this.sensors.get(name) !== definition) return
         this.sensors.delete(name)
         const held = subscription()
         if (held) this.unsubscribe(this.socket!, name)
@@ -950,7 +955,7 @@ export class Aide {
                 error: undefined,
               })
               // `hello` is the first frame after the binding; whatever waited for a socket follows it.
-              this.greet(bound, 'bound')
+              this.greet(bound)
               this.next.resolve(bound)
             },
             request: (from, id, method, params) => this.requested(from, id, method, params),
@@ -959,10 +964,9 @@ export class Aide {
         )
         const close = () => socket.close()
         signal.addEventListener('abort', close, { once: true })
-        await socket.closed
+        await new Promise((resolve) => socket.ended.addEventListener('abort', resolve))
         signal.removeEventListener('abort', close)
         for (const name of [...socket.subscriptions.keys()]) this.unsubscribe(socket, name)
-        this.talk.lost(socket)
         if (this.socket === socket) {
           this.socket = undefined
           this.next = resolvers<Socket>()
@@ -979,18 +983,8 @@ export class Aide {
               ? new AideError('unauthorized', 'The relay refused the credential.')
               : undefined,
         })
-        await new Promise<void>((resolve) => {
-          const resume = () => {
-            clearTimeout(timer)
-            signal.removeEventListener('abort', resume)
-            this.skipWait = undefined
-            resolve()
-          }
-          const timer = setTimeout(resume, delay)
-          this.skipWait = resume
-          signal.addEventListener('abort', resume, { once: true })
-          if (signal.aborted) resume()
-        })
+        this.wake = new AbortController()
+        await pause(delay, signal, this.wake.signal)
       }
     } catch (thrown) {
       // The address or the credential could not be had: the host's way of saying there is nothing to connect to.
@@ -1011,7 +1005,7 @@ export class Aide {
       app,
       ...(coworld && { coworld }),
       ...(guide !== undefined && { guide }),
-      sensors: [...this.sensors.values()].map(({ definition: { name, description, value, subscribe, pull } }) => ({
+      sensors: [...this.sensors.values()].map(({ name, description, value, subscribe, pull }) => ({
         name,
         description,
         ...(subscribe && { subscribe: { reports: subscribe.reports, min_interval_ms: subscribe.minIntervalMs } }),
@@ -1034,39 +1028,34 @@ export class Aide {
     void Promise.resolve().then(() => {
       this.helloQueued = false
       const socket = this.socket
-      // With the cogent away there is nobody to tell, and a request would wake the workspace: the `hello` sent
-      // when presence turns true carries the registration as it is then.
-      if (socket?.open && socket.present !== false) this.greet(socket, 'registration')
+      // Only while the cogent is present: with it away a request would wake the workspace, and the `hello` sent
+      // when the relay announces it carries the registration as it is then. The subscriptions of the sensors still
+      // registered go on; a removed sensor's ended when it was removed.
+      if (socket?.open && socket.present !== false) this.greet(socket)
     })
   }
 
   /** Sends `hello`, and again while the workspace is starting or no answer comes. A later `hello` replaces it. */
-  private greet(socket: Socket, reason: 'bound' | 'presence' | 'registration') {
-    // A `hello` after presence turned true starts over; one for a changed registration keeps the subscriptions
-    // of the sensors still registered (a removed sensor's ended when it was removed).
-    if (reason === 'presence') for (const name of [...socket.subscriptions.keys()]) this.unsubscribe(socket, name)
+  private greet(socket: Socket) {
     const body = this.registration()
     const text = JSON.stringify(body)
     // An unanswered `hello` that says the same is the same request: it keeps its id.
-    const id =
-      socket.hello && !socket.hello.answered && socket.hello.text === text ? socket.hello.id : crypto.randomUUID()
-    const hello = { id, text, answered: false }
+    const hello = { id: socket.hello?.text === text ? socket.hello.id : crypto.randomUUID(), text }
     socket.hello = hello
-    const run = ++socket.helloRun
-    const current = () => socket.open && socket.helloRun === run
+    const current = () => socket.open && socket.hello === hello
     void (async () => {
       const startedAt = Date.now()
       for (let attempt = 0, starting = 0; ;) {
-        const reply = await socket.request(id, 'hello', body).then(
+        const reply = await socket.request(hello.id, 'hello', body).then(
           (result) => ({ result }),
           (error: unknown) => ({ error: asAideError(error) })
         )
         if (!current()) return
         if ('result' in reply) {
-          hello.answered = true
+          socket.hello = undefined
           this.setConnection({ ready: true, workspace: undefined, error: undefined })
           const chat = isObject(reply.result) && isObject(reply.result.chat) ? reply.result.chat : {}
-          return this.talk.greeted(socket, chat)
+          return this.talk.greeted(chat)
         }
         const { error } = reply
         if (error.kind === 'starting' && ++starting < startingAttempts && Date.now() - startedAt < startingDeadlineMs) {
@@ -1087,19 +1076,17 @@ export class Aide {
   }
 
   private notified(socket: Socket, method: string, params: Record<string, unknown>) {
-    if (method === 'chat.message' || method === 'chat.state') return this.talk.notified(socket, method, params)
+    if (method === 'chat.message' || method === 'chat.state') return this.talk.notified(method, params)
     if (method !== 'aide.presence' || typeof params.present !== 'boolean') return
-    const was = socket.present
+    const first = socket.present === undefined
     socket.present = params.present
-    if (!params.present) {
-      // Presence turning false ends every subscription.
-      for (const name of [...socket.subscriptions.keys()]) this.unsubscribe(socket, name)
-      return this.setConnection({ present: false, ready: false })
-    }
+    // Every word on presence ends every subscription: the cogent left, or the one there now is a new connection.
+    for (const name of [...socket.subscriptions.keys()]) this.unsubscribe(socket, name)
+    if (!params.present) return this.setConnection({ present: false, ready: false })
     this.setConnection({ present: true, workspace: undefined })
-    // The relay's first word on presence is not a turn: the `hello` sent at the binding is already on its way.
-    if (was !== false) return
-    this.greet(socket, 'presence')
+    // The relay's first word on presence needs no `hello`: the one sent at the binding is already on its way.
+    if (first) return
+    this.greet(socket)
     // After the `hello`, so that a request that waited for the cogent follows it.
     socket.presenceTurn.abort()
     socket.presenceTurn = new AbortController()
@@ -1110,7 +1097,8 @@ export class Aide {
       this.setConnection({ ready: false, workspace: error.kind })
   }
 
-  private async ask(method: string, params: object, socket = this.socket) {
+  private async ask(method: string, params: object) {
+    const socket = this.socket
     if (!socket) throw new AideError('transport_unavailable', 'There is no connection to your workspace now.')
     try {
       return await socket.request(crypto.randomUUID(), method, params)
@@ -1205,7 +1193,7 @@ export class Aide {
   private async pull(socket: Socket, id: string | number, params: Record<string, unknown>) {
     socket.sendText(
       await this.answer(socket, id, async () => {
-        const sensor = typeof params.sensor === 'string' ? this.sensors.get(params.sensor)?.definition : undefined
+        const sensor = typeof params.sensor === 'string' ? this.sensors.get(params.sensor) : undefined
         if (!sensor?.pull)
           throw new AideError('not_found', `This app has no sensor named ${String(params.sensor)} to pull.`)
         return { value: (await sensor.pull.read(params.args)) ?? null }
@@ -1215,7 +1203,7 @@ export class Aide {
 
   private subscribe(socket: Socket, id: string | number, params: Record<string, unknown>) {
     const sensor = typeof params.sensor === 'string' ? this.sensors.get(params.sensor) : undefined
-    const part = sensor?.definition.subscribe
+    const part = sensor?.subscribe
     if (!sensor || !part)
       return socket.sendText(
         refusalText(id, 'not_found', `This app has no sensor named ${String(params.sensor)} to subscribe to.`)
@@ -1223,7 +1211,7 @@ export class Aide {
     const asked = params.interval_ms ?? 0
     if (typeof asked !== 'number' || !Number.isFinite(asked) || asked < 0)
       return socket.sendText(refusalText(id, 'invalid', 'interval_ms must be a number of milliseconds, zero or more.'))
-    const { name } = sensor.definition
+    const { name } = sensor
     // A second subscribe replaces the first. Events not pushed yet are still owed.
     const before = socket.subscriptions.get(name)
     clearTimeout(before?.timer)
@@ -1261,7 +1249,7 @@ export class Aide {
   }
 
   private async push(socket: Socket, held: Subscription) {
-    const { name, subscribe: part } = held.sensor.definition
+    const { name, subscribe: part } = held.sensor
     const live = () => socket.open && socket.subscriptions.get(name) === held
     if (!live() || !part) return
     const head = `{"jsonrpc":"2.0","method":"sense","params":{"sensor":${JSON.stringify(name)},"seq":${held.seq + 1},`
@@ -1316,6 +1304,8 @@ export class Aide {
     if (held.events.length) this.schedule(socket, held)
   }
 }
+
+export type { Aide }
 
 /** Connects an app to its person's cogent, and keeps it connected until `options.signal` aborts. */
 export function connectAide(options: AideOptions): Aide {

@@ -46,7 +46,8 @@ It originates four frames and no others:
 
 - The binding, above.
 - `{"jsonrpc":"2.0","method":"aide.presence","params":{"present":true|false}}` to each app, when it binds and
-  whenever the cogent arrives or leaves.
+  whenever the cogent arrives or leaves. A cogent connection that replaces another arrives, so `present: true` can
+  follow `present: true`.
 - To the cogent, when an app's socket closes: the frame for `frontend.closed` (below).
 - A refusal, when an app sends a request (a frame with both `id` and `method`) while no cogent is connected:
   `{"jsonrpc":"2.0","id":<id>,"error":{"code":-32000,"message":"...","data":{"code":"starting","retry_after_ms":2000}}}`.
@@ -98,7 +99,8 @@ not run an `act` twice for one `id` it has already answered on this connection.
 ## Registration: `hello`
 
 App to cogent, a request. The app sends it as its first frame after the binding (which wakes a sleeping
-workspace), again each time presence turns from false to true, and again whenever its sensors or actuators change
+workspace), again each time the relay announces `present: true` after that (the cogent's connection is a new one, which has
+not heard from this app), and again whenever its sensors or actuators change
 while the cogent is present. Each `hello` replaces the one before it on this connection.
 
 ```json
@@ -163,7 +165,7 @@ Result:
 when it has none), and `busy` whether the cogent is working on a message in it.
 
 After every `hello` the cogent sends `subscribe` again for each sensor it wants. The app drops all subscriptions
-when it sends a `hello` after presence turned true, and keeps them, for the sensors still registered, when it sends
+when it sends a `hello` because the relay announced the cogent, and keeps them, for the sensors still registered, when it sends
 a `hello` only because its registration changed.
 
 ## chat
@@ -245,8 +247,8 @@ The app then pushes readings as `sense` notifications, at most one per interval 
   last push. The app may bound what it holds between pushes; `dropped` counts the oldest ones it let go.
 - `seq` counts up from 1 for each sensor on each subscription, so the cogent can tell a missed push.
 
-A subscription ends with `unsubscribe`, when a `hello` no longer registers the sensor, when presence turns false,
-or when the connection closes.
+A subscription ends with `unsubscribe`, when a `hello` no longer registers the sensor, when the relay
+sends `aide.presence`, or when the connection closes.
 
 The cogent keeps one subscription per sensor per connection, at the shortest interval any of its parts wants, and
 hands the readings to those parts itself. That routing is inside the cogent and is not part of this protocol.

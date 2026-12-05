@@ -51,8 +51,7 @@ export class AideWorkspaceClient {
       throw new AideError(
         'workspace_request_failed',
         isObject(detail) && typeof detail.detail === 'string' ? detail.detail : response.statusText,
-        { detail },
-        response.status
+        { status: response.status, detail }
       )
     }
     return response

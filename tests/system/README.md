@@ -98,7 +98,7 @@ The methods act on the app bound most recently, and wait for one if none is boun
 | `until(read, { timeoutMs, what })` | Calls `read` every 10 ms and resolves with what it returns once that is not `undefined`, `null` or `false`. |
 | `mark()` | The number of entries received so far; pass it as `from` to consider only what arrives after. |
 | `received` | Everything apps sent after their credential, oldest first. |
-| `connections` | One record for each socket accepted: `{ index, path, testClient, token, bound, closeCode, hello }`. `token` is the first frame's credential or null, `closeCode` is null while the socket is open, `hello` is the newest registration, `testClient` is the upgrade's `x-aide-test-client` header or null. |
+| `connections` | One record for each socket accepted: `{ index, path, testClient, token, bound, closeCode, hello }`. `token` is the first frame's credential or null, `closeCode` is null while the socket is open, then the code the relay closed it with or, when the app closed it, the app's code, `hello` is the newest registration, `testClient` is the upgrade's `x-aide-test-client` header or null. |
 | `thread` | `{ id, busy, messages }`, the cogent's side of the chat. |
 | `state` | `{ handshakes, refusedHandshakes, effects }`: upgrade attempts, how many were refused with 503, and how many `chat.send` requests added a message. |
 | `report()` | The report described under the program, as an object. |
@@ -219,7 +219,7 @@ The steps, in order, by their names in the report. "The cogent" and "the relay" 
 
 | Step | What happens, and what must be true |
 | --- | --- |
-| `auth_refused` | The app's first connection carries `wrong-credential`. The relay closes it with 1008 and sends no binding. |
+| `auth_refused` | The app's first connection carries `wrong-credential`. The relay closes it with 1008 and sends no binding, and the app connects again. The step looks at the code the relay sent, not at whether the app's transport echoed the Close frame. |
 | `handshake_refused` | The second upgrade is refused with HTTP 503. The app connects a third time and is bound. |
 | `binding` | The bound connection carried `test-credential`. |
 | `hello_starting` | No cogent is connected. The app's `hello`, its first frame after the binding, is refused as `starting` with `retry_after_ms: 2000`. 250 ms later presence turns true, and the app must send `hello` again within 1500 ms of that: it does not wait out the 2000. `detail.sameId` says whether it kept the id. |
@@ -241,6 +241,7 @@ The steps, in order, by their names in the report. "The cogent" and "the relay" 
 | `unsubscribe` | `unsubscribe clicks` is answered `{}`. A click after it is not pushed for 500 ms. |
 | `sensor_with_both` | `subscribe board` pushes `{ "size": 3 }` with `seq` 1; `pull board {"row":2}` is answered `{ "value": { "row": 2, "cells": [2, 4, 6] } }`. |
 | `presence_returns` | Presence turns false, and 200 ms later true. The app sends `hello` within 1500 ms and `chat.history` after it. Its subscriptions are gone: `set_counter` to 7 pushes nothing for 400 ms. `subscribe counter` again pushes `{ "count": 7 }` with `seq` 1. |
+| `cogent_replaced` | The relay announces `present: true` again, with no `false` before it: another cogent connection took the workspace over. The app sends `hello` within 1500 ms and `chat.history` after it. The subscription to `counter` is gone: `set_counter` to 8 pushes nothing for 400 ms. |
 | `pull_with_arguments` | `pull document {"from":2,"to":4}` is answered `{ "value": { "lines": ["line 2", "line 3", "line 4"] } }`; with `from: "x"`, `invalid`; `pull nope`, and `pull counter`, which has no pull part, `not_found`. |
 | `act_success` | `act echo` with nested arguments is answered `{ "result": <the same> }`. |
 | `act_errors` | `act refuse` with each of the five kinds is answered with `{ "code": -32000, "message": <non-empty>, "data": { "code": <kind> } }`, `busy` with `retry_after_ms: 500`. `act nope` is answered `not_found`. |

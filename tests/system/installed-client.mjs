@@ -97,10 +97,11 @@ const shown: AideConnection['socket'] = aide.connection.socket
 const texts: string[] = aide.chat.messages.map((message: AideMessage) => message.text)
 const sent: Promise<{ thread: string; seq: number }> = aide.chat.send('Hello', { screen: 'mixer' })
 const stopped: Promise<boolean> = aide.chat.cancel()
+const more: Promise<boolean> = aide.chat.earlier()
 const viaWorkspace: Aide = new AideWorkspaceClient({ baseUrl: '/api' }).connect('workspace', 'https://site.example', {
   credential: () => 'a credential', app: { id: 'consumer' }, signal: lifetime.signal,
 })
-void shown; void texts; void sent; void stopped; void viaWorkspace
+void shown; void texts; void sent; void stopped; void more; void viaWorkspace
 `)
   execFileSync(new URL('../../node_modules/.bin/tsc', import.meta.url).pathname, [
     '--noEmit', '--strict', '--lib', 'ES2023', '--types', 'node', '--target', 'ES2022',
@@ -172,6 +173,43 @@ void shown; void texts; void sent; void stopped; void viaWorkspace
     assert.deepEqual([...items.entries()], [[old, oldValue]])
     assert.deepEqual(first.peer.thread.messages.map(message => message.text), ['Kept'])
     assert.deepEqual(second.chat.messages.map(message => message.text), ['Kept'])
+  }
+
+  // A long thread: its first read takes the newest 200 messages, earlier() the page before the oldest held, and a
+  // later hello only what was said since.
+  stage = 'checking the first read of a long thread'
+  {
+    const { peer } = await scene(sdk, {}, false)
+    for (let n = 1; n <= 450; n++) peer.say(`Message ${n}`, { push: false })
+    const life = new AbortController()
+    const aide = startTestApp(sdk, { url: peer.url(), signal: life.signal, createWebSocket, credential: () => 'test-credential' })
+    cleanups.push(async () => (life.abort(), await aide.closed))
+    const heard = []
+    aide.chat.onMessage(message => heard.push(message.seq))
+    const histories = () => peer.received.filter(({ frame }) => frame.method === 'chat.history').map(({ frame }) => frame.params)
+    const seqs = () => aide.chat.messages.map(message => message.seq)
+    const range = (from, to) => Array.from({ length: to - from + 1 }, (_, index) => from + index)
+    await peer.until(() => aide.chat.messages.length > 0, { what: 'the app to have read the thread' })
+    assert.deepEqual(histories(), [{ after_seq: 250 }])
+    assert.deepEqual(seqs(), range(251, 450))
+    assert.equal(await aide.chat.earlier(), true)
+    assert.deepEqual(seqs(), range(51, 450))
+    assert.equal(await aide.chat.earlier(), false)
+    assert.deepEqual(aide.chat.messages, peer.thread.messages)
+    assert.deepEqual(histories().slice(1), [{ after_seq: 50, limit: 200 }, { after_seq: 0, limit: 50 }])
+    // With the first message held there is nothing to ask for.
+    assert.equal(await aide.chat.earlier(), false)
+    assert.equal(histories().length, 3)
+    assert.deepEqual(heard, range(251, 450), 'onMessage is for messages that join the end')
+
+    peer.setPresent(false)
+    peer.say('While the cogent was away.', { push: false })
+    const mark = peer.mark()
+    peer.setPresent(true)
+    const later = await peer.waitFor(frame => frame.method === 'chat.history', { from: mark, what: 'chat.history after the later hello' })
+    assert.deepEqual(later.frame.params, { after_seq: 450 })
+    await peer.until(() => aide.chat.messages.length === 451, { what: 'the app to have the message said since' })
+    assert.deepEqual(heard, range(251, 451))
   }
 
   // What the conventional script leaves to each client: its own limits, refusals and registration changes.
@@ -267,7 +305,7 @@ void shown; void texts; void sent; void stopped; void viaWorkspace
     assert.equal(peer.connections.filter(connection => connection.bound).length, 1)
   }
 
-  console.log(customSocket ? 'Injected ws:' : 'Native WebSocket:', 'PASS installed SDK: the default script (credential, handshake, hello, chat, sensors, actuators, limits), outbox, refusals, registration changes')
+  console.log(customSocket ? 'Injected ws:' : 'Native WebSocket:', 'PASS installed SDK: the default script (credential, handshake, hello, chat, sensors, actuators, limits), outbox, long threads, refusals, registration changes')
 } catch (error) {
   // Said before anything is put away, so that a cleanup that cannot finish does not hide it.
   console.error(error)

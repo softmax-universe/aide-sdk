@@ -6,7 +6,13 @@ import std/[asyncdispatch, asyncnet, json, monotimes, nativesockets, options,
   strutils, tables, times]
 import softmax_aide
 
-const Token = "test-credential"
+const
+  Token = "test-credential"
+  App = AideApp(id: "aide_test_app")
+
+proc open(server: string, token = Token, workspaceId = ""): AideLink =
+  openAide(App, credential = proc(): string = token, server = server,
+    workspaceId = workspaceId)
 
 type
   Seen = object
@@ -81,7 +87,7 @@ const
   Lookup = "GET /api/observatory/v2/hermes"
   Resume = "PUT /api/observatory/v2/cogents/ply_1/hermes/lifecycle"
   Frontend = "GET /api/observatory/v2/workspaces/" &
-    "58bda2da-38b3-4d5e-9f3a-0c1d2e3f4a5b/aide/1.0.0/frontend"
+    "58bda2da-38b3-4d5e-9f3a-0c1d2e3f4a5b/aide/2/frontend"
 
 block savedCredentials:
   # The `softmax` command writes one account credential per server.
@@ -114,10 +120,16 @@ block readingAWorkspace:
   # softmax.com forwards only an upgrade that carries a credential.
   doAssert socketUrl(DefaultServer, found.id) ==
     "wss://softmax-api.softmax.com/v2/workspaces/" & found.id &
-      "/aide/1.0.0/frontend"
+      "/aide/2/frontend"
   doAssert socketUrl("http://127.0.0.1:8787/api", found.id) ==
     "ws://127.0.0.1:8787/api/observatory/v2/workspaces/" & found.id &
-      "/aide/1.0.0/frontend"
+      "/aide/2/frontend"
+  doAssert socketUrl("https://softmax.example/api", found.id) ==
+    "wss://softmax.example/api/observatory/v2/workspaces/" & found.id &
+      "/aide/2/frontend"
+  # A relay's own address, such as a local stand-in's, is used as it is.
+  doAssert socketUrl("ws://127.0.0.1:8787", "ws_local") ==
+    "ws://127.0.0.1:8787/v2/workspaces/ws_local/aide/2/frontend"
   for status in [401, 403]:
     doAssertRaises(SignedOutError):
       discard workspaceOf(status, "{}")
@@ -144,7 +156,7 @@ block aLinkFindsAndWakesTheWorkspaceItself:
   # the order of the requests and that the upgrade carries no credential.
   let platform = startPlatform({Lookup: (200, record("suspended")),
     Resume: (200, record("provisioning"))}, chunked = true)
-  let link = openAide(Token, platform.server)
+  let link = open(platform.server)
   link.settle(proc(): bool = platform.seen.len == 3)
   doAssert platform.calls == @[Lookup, Resume, Frontend]
   doAssert platform.seen[0].authorization == "Bearer " & Token
@@ -153,51 +165,80 @@ block aLinkFindsAndWakesTheWorkspaceItself:
   # The upgrade names the protocol and carries no credential: that follows
   # in the socket's first frame.
   doAssert platform.seen[2].authorization == ""
-  doAssert platform.seen[2].protocol == "aide.1.0.0"
+  doAssert platform.seen[2].protocol == "aide.2"
   link.settle(proc(): bool = not link.status.startsWith("Connecting"))
-  doAssert not link.bound and not link.signedOut
+  doAssert link.connection == AideConnection(socket: AideConnecting)
   link.close()
+  doAssert link.connection.socket == AideClosed
 
 block aRunningWorkspaceIsNotResumed:
   let platform = startPlatform({Lookup: (200, record("ready"))})
-  let link = openAide(Token, platform.server)
+  let link = open(platform.server)
   link.settle(proc(): bool = platform.seen.len == 2)
   doAssert platform.calls == @[Lookup, Frontend]
   link.close()
 
-block aLinkStopsWhenSoftmaxRefusesTheCredential:
+block aNamedWorkspaceIsNotLookedUp:
+  # A server and a workspace id are all a link needs: nothing is asked of
+  # the platform, and the socket is the first request made.
+  let platform = startPlatform({Lookup: (200, record("ready"))})
+  let link = open(platform.server,
+    workspaceId = "58bda2da-38b3-4d5e-9f3a-0c1d2e3f4a5b")
+  link.settle(proc(): bool = platform.seen.len == 1)
+  doAssert platform.calls == @[Frontend]
+  doAssert platform.seen[0].authorization == "" and
+    platform.seen[0].protocol == "aide.2"
+  link.close()
+  # A relay's own address has no platform behind it, so it needs the id.
+  doAssertRaises(ValueError):
+    discard open("ws://127.0.0.1:8787")
+  doAssertRaises(ValueError):
+    discard open("127.0.0.1:8787")
+
+block aRefusedCredentialIsNotSentAgain:
   let platform = startPlatform({Lookup: (401, "{}")})
-  let link = openAide(Token, platform.server)
-  link.settle(proc(): bool = link.signedOut)
+  var token = Token
+  let link = openAide(App, credential = proc(): string = token,
+    server = platform.server, workspaceId = "")
+  link.settle(proc(): bool = link.connection.error.kind == "unauthorized")
   doAssert link.status == "Not signed in to Softmax. Run `softmax login`."
-  for _ in 0 ..< 1500:
+  # The link asks for the credential again before each try, and tries only
+  # one Softmax has not refused.
+  let patience = getMonoTime() + initDuration(milliseconds = 1500)
+  while getMonoTime() < patience:
     link.pump()
     if hasPendingOperations():
       poll(1)
   doAssert platform.calls == @[Lookup], "a refused credential is not retried"
+  token = "another-credential"
+  link.settle(proc(): bool = platform.seen.len == 2)
+  doAssert platform.seen[1].authorization == "Bearer another-credential"
+  link.close()
   # Without a credential nothing is asked at all.
   let silent = startPlatform({Lookup: (200, record("ready"))})
-  let unsigned = openAide("", silent.server)
+  let unsigned = open(silent.server, token = "")
   for _ in 0 ..< 50:
     unsigned.pump()
     if hasPendingOperations():
       poll(1)
-  doAssert unsigned.signedOut and silent.seen.len == 0
+  doAssert unsigned.connection.error.kind == "unauthorized" and
+    silent.seen.len == 0
 
 block anAccountWithoutACogentIsTold:
   let platform = startPlatform({Lookup: (200, "null")})
-  let link = openAide(Token, platform.server)
+  let link = open(platform.server)
   link.settle(proc(): bool = "no cogent yet" in link.status)
-  doAssert not link.signedOut
+  doAssert link.connection.error.kind == ""
   link.close()
 
 block aCredentialThatCouldNotBeAHeaderIsNotSent:
   let platform = startPlatform({Lookup: (200, record("ready"))})
-  let link = openAide("x\r\nHost: elsewhere", platform.server)
+  let link = open(platform.server, token = "x\r\nHost: elsewhere")
   for _ in 0 ..< 50:
     link.pump()
     if hasPendingOperations():
       poll(1)
-  doAssert link.signedOut and platform.seen.len == 0
+  doAssert link.connection.error.kind == "unauthorized" and
+    platform.seen.len == 0
 
-echo "PASS workspaces: saved credential, reading a workspace, the link's lookup, resume and refusals"
+echo "PASS workspaces: saved credential, reading a workspace, the link's lookup, resume and refusals, a named workspace"
