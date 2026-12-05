@@ -1,5 +1,4 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes, timingSafeEqual } from 'node:crypto'
-import { z } from 'zod'
 import { AideWorkspaceClient } from './index.js'
 
 export interface AideWebsiteAuthOptions {
@@ -160,7 +159,9 @@ export function createAideWebsiteAuth(options: AideWebsiteAuthOptions) {
 
     if (!exchanged.ok) return new Response('Softmax refused the sign-in. Please try again.', { status: 502 })
 
-    const { token } = z.object({ token: z.string().min(1) }).parse(await exchanged.json())
+    const { token } = (await exchanged.json()) as { token?: unknown }
+    if (typeof token !== 'string' || !token)
+      return new Response('Softmax refused the sign-in. Please try again.', { status: 502 })
     const headers = new Headers()
     headers.append('set-cookie', cookie(SESSION_COOKIE, seal(SESSION_COOKIE, token), SESSION_SECONDS))
     headers.append('set-cookie', cookie(STATE_COOKIE, '', 0))

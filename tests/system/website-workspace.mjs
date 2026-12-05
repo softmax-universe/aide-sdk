@@ -110,7 +110,7 @@ try {
   assert.deepEqual(requests.at(-1), ['GET', '/v2/hermes', null])
   assert.equal(
     client.relayUrl(record.provisioning_id, website),
-    api.replace('http:', 'ws:') + '/v2/workspaces/' + record.provisioning_id + '/aide/1.0.0/frontend'
+    api.replace('http:', 'ws:') + '/v2/workspaces/' + record.provisioning_id + '/aide/2/frontend'
   )
   callback.searchParams.set('code', 'redirect-code')
   const refused = await auth.handle(new Request(callback, { headers: { cookie: stateCookie } }))
