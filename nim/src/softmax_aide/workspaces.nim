@@ -44,6 +44,12 @@ proc savedCredential*(credentials, server: string): string =
         line[0 ..< separator].unquoted == server:
       return line[separator + 2 .. ^1].unquoted
 
+proc softmaxWorkspace*(): string =
+  ## The workspace `SOFTMAX_WORKSPACE_ID` names, or "" to look up the
+  ## account's own. Naming one is how a program is pointed at a stand-in
+  ## relay, which has no account to look a workspace up for.
+  getEnv("SOFTMAX_WORKSPACE_ID")
+
 proc softmaxCredential*(server = softmaxServer()): string =
   ## The credential to act as the player: `SOFTMAX_TOKEN` when set, else the
   ## one `softmax login` saved for `server`. "" when there is neither.
@@ -101,14 +107,21 @@ proc resumeUrl*(server: string, workspace: Workspace): string =
 
 const ResumeBody* = """{"desired_state":"running"}"""
 
+proc isRelay*(server: string): bool =
+  ## A server given as a WebSocket address is a relay itself, such as a local
+  ## stand-in: there is no platform behind it to look a workspace up on.
+  server.startsWith("ws://") or server.startsWith("wss://")
+
 proc socketUrl*(server, workspaceId: string): string =
-  ## Where a frontend's socket to the workspace's relay opens. softmax.com
-  ## forwards a WebSocket upgrade only when it carries a header or a session
-  ## cookie, and this client's carries neither: its credential is the first
-  ## frame. So for the default server the socket opens on the API's own host.
+  ## Where an app's socket to the workspace's relay opens. It carries no
+  ## credential: that is the socket's first frame.
+  ##
+  ## softmax.com forwards a WebSocket upgrade only when it carries a header
+  ## or a session cookie, and this one carries neither, so for the default
+  ## server the socket opens on the API's own host. Another Softmax server
+  ## has the API under `/observatory`. A relay's own address is used as it is.
   let api =
-    if server == DefaultServer: DefaultApiHost
-    else: server & "/observatory"
-  # http becomes ws and https becomes wss.
-  "ws" & api[4 .. ^1] & "/v2/workspaces/" & segment(workspaceId) &
-    "/aide/1.0.0/frontend"
+    if server.isRelay: server
+    elif server == DefaultServer: "wss" & DefaultApiHost[5 .. ^1]
+    else: "ws" & server[4 .. ^1] & "/observatory" # http to ws, https to wss.
+  api & "/v2/workspaces/" & segment(workspaceId) & "/aide/2/frontend"

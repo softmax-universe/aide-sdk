@@ -127,13 +127,19 @@ QUrl resumeUrl(const QString& server, const Workspace& workspace)
 		+ QStringLiteral("/hermes/lifecycle"));
 }
 
-QUrl socketUrl(const QString& server, const QString& workspaceId)
+QUrl socketUrl(const QString& server, const QString& workspaceId, const QString& relay)
 {
 	if (!usableSegment(workspaceId)) { return {}; }
-	const QString api = server == DefaultServer ? DefaultApiHost : server + QStringLiteral("/observatory");
+	QString base = relay;
+	while (base.endsWith(QLatin1Char('/'))) { base.chop(1); }
+	if (base.isEmpty()) { base = server == DefaultServer ? DefaultApiHost : server + QStringLiteral("/observatory"); }
 	// http becomes ws and https becomes wss.
-	return QUrl(QStringLiteral("ws") + api.mid(4) + QStringLiteral("/v2/workspaces/") + workspaceId
-		+ QStringLiteral("/aide/1.0.0/frontend"));
+	if (base.startsWith(QLatin1String("http://")) || base.startsWith(QLatin1String("https://")))
+	{
+		base = QStringLiteral("ws") + base.mid(4);
+	}
+	if (!base.startsWith(QLatin1String("ws://")) && !base.startsWith(QLatin1String("wss://"))) { return {}; }
+	return QUrl(base + QStringLiteral("/v2/workspaces/") + workspaceId + QStringLiteral("/aide/2/frontend"));
 }
 
 } // namespace softmax::aide

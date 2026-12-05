@@ -1,44 +1,33 @@
 {
   "name": "@softmax-universe/aide",
-  "version": "0.4.1",
+  "version": "0.5.0",
   "type": "module",
-  "description": "TypeScript client for the Softmax-hosted AIDE workspace relay",
-  "license": "(MIT AND Apache-2.0)",
+  "description": "TypeScript client for AIDE 2: an app's link to its person's Softmax cogent",
+  "license": "MIT",
   "files": [
     "dist",
     "README.md",
-    "LICENSE",
-    "OPENAI-LICENSE.txt"
+    "LICENSE"
   ],
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
     },
-    "./message-schema": "./dist/generated/agent-contract.json",
     "./server": {
       "types": "./dist/server.d.ts",
       "import": "./dist/server.js"
     }
   },
   "scripts": {
-    "build": "npm run check:schema && tsc && esbuild src/index.ts --bundle --format=esm --platform=neutral --target=es2022 --packages=external --outfile=dist/index.js && node scripts/copy-schema.mjs && esbuild src/server.ts --bundle --format=esm --platform=node --target=node24 --packages=external --external:./index.js --outfile=dist/server.js",
+    "build": "tsc && esbuild src/index.ts --bundle --format=esm --platform=neutral --target=es2022 --packages=external --outfile=dist/index.js && esbuild src/server.ts --bundle --format=esm --platform=node --target=node24 --packages=external --external:./index.js --outfile=dist/server.js",
     "typecheck": "tsc --noEmit",
     "prepack": "npm run build",
-    "test": "node tests/system/installed-client.mjs && node tests/system/installed-client.mjs --custom-websocket && node tests/system/website-workspace.mjs",
-    "check:schema": "node scripts/check-schema.mjs",
-    "generate:work-types": "node scripts/generate-work-types.mjs"
-  },
-  "dependencies": {
-    "ajv": "8.20.0",
-    "ajv-formats": "3.0.1",
-    "zod": "4.6.7"
+    "test": "node tests/system/installed-client.mjs && node tests/system/installed-client.mjs --custom-websocket && node tests/system/website-workspace.mjs"
   },
   "devDependencies": {
     "@types/node": "26.6.5",
     "esbuild": "0.28.2",
-    "json-schema-to-typescript": "16.0.0",
-    "openapi-typescript": "7.13.0",
     "oxfmt": "0.74.0",
     "typescript": "5.9.3",
     "ws": "8.19.0"
