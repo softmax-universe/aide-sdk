@@ -317,6 +317,107 @@ windy's native TLS verifies a certificate's chain but not that it belongs to the
 checks that, the credential is exposed to anyone who can both intercept the connection and present a certificate a
 public authority issued them for another name.
 
+## Native Qt client
+
+The `softmax_aide` library in [qt](qt/) is the AIDE 2 client for a C++ program with a Qt event loop. It has the
+shape of the TypeScript client above in Qt's idiom: a `QObject` with signals, closures for what the app does, and
+`QJsonValue` for what travels. Nothing blocks, and everything happens on the thread the `Aide` lives on. The
+network is Qt's (`QWebSocket`, `QNetworkAccessManager`).
+
+```cpp
+#include "softmax_aide/Aide.h"
+using namespace softmax::aide;
+
+AideOptions options;
+options.app = {"lmms", "LMMS", "1.3.0", "native"};
+options.guide = "A music editor. ...";
+auto* aide = new Aide(options, parent);
+
+aide->addActuator({"set_tempo", "Sets the tempo, in beats a minute.",
+    {{"type", "object"}, {"properties", QJsonObject{{"bpm", QJsonObject{{"type", "number"}, {"minimum", 10}, {"maximum", 999}}}}}},
+    {}, [song](const QJsonValue& args) -> AideResult {
+        const QJsonValue bpm = args.toObject().value("bpm");
+        if (!bpm.isDouble()) { return AideResult::refused("invalid", "bpm must be a number."); }
+        song->setTempo(bpm.toDouble());
+        return QJsonObject{{"bpm", song->tempo()}};
+    }});
+
+// Watched: read again, at most every 250 ms, after each `sensorChanged`, and pushed when it differs.
+aide->addSensor({"transport", "Whether it plays, and where.",
+    AideSubscribe::state(250, [song] { return song->transport(); }), {}, {}});
+connect(song, &Song::moved, aide, [aide] { aide->sensorChanged("transport"); });
+
+// Events: each one counts, and those between two pushes travel together.
+aide->addSensor({"user_action", "What the person just did.", AideSubscribe::events(250), {}, {}});
+aide->sensorEvent("user_action", QJsonObject{{"change", "set"}, {"control", "volume"}});
+
+// Asked for, with arguments, answered now or when the reading is ready.
+aide->addSensor({"audio", "Some bars, rendered.", {}, AidePull{{},
+    [renderer](const QJsonValue& args, AideReply reply) { renderer->render(args, [reply](const QJsonObject& clip) { reply(clip); }); }}, {}});
+
+aide->open();
+
+AideChat* chat = aide->chat();
+connect(chat, &AideChat::changed, view, [=] { view->draw(chat->messages(), chat->pending(), chat->state()); });
+connect(aide, &Aide::connectionChanged, view, [=](const AideConnection& connection) { view->setStatus(connection.status); });
+chat->send("Make the bass louder");
+```
+
+[`Aide.h`](qt/include/softmax_aide/Aide.h) is the whole interface. The app registers actuators and sensors and
+draws the chat; everything on the wire is the client's: the credential as the socket's first frame, the binding,
+`hello` and when it is sent again (after each binding, when the cogent returns, when the registration changes),
+subscriptions with their intervals, deduplication, event buffers and `seq`, the answers to `act`, `pull`,
+`subscribe` and `unsubscribe`, the guard against a frame over the relay's limit, the chat's history after every
+`hello` and after a skipped message, retries under the same id, and a new connection, with backoff, after every
+loss. `AideConnection::status` says where the link is in words for the person.
+
+It does no sign-in. The credential is `SOFTMAX_TOKEN`, or the one `softmax login` saved for the server in
+`SOFTMAX_API_URL` (softmax.com unless set); `AideOptions::credential` supplies another. The client looks up the
+account's workspace on that server before each connection and wakes it when it is stopped. It does not create a
+workspace for an account without one.
+
+It differs from the TypeScript client in three places. A refused credential is asked for again and tried again
+with the same backoff as a lost connection, since `softmax login` in a terminal is how a desktop program gets a
+new one. Messages that were not delivered are not kept across runs of the program. And there is no
+`createWebSocket`: the socket is Qt's.
+
+### Against a local relay
+
+| Variable | Meaning |
+| --- | --- |
+| `AIDE_RELAY_URL` | A relay to open the socket on in place of Softmax's, as `http(s)://` or `ws(s)://host[:port][/prefix]`. The path `/v2/workspaces/<id>/aide/2/frontend` is added to it. |
+| `AIDE_WORKSPACE_ID` | The workspace to connect to. With it, no workspace is looked up or woken. |
+| `SOFTMAX_TOKEN` | The credential sent as the first frame: whatever the relay takes. |
+
+With the first two set, a program built on this client asks nothing of Softmax: it connects to
+`<AIDE_RELAY_URL>/v2/workspaces/<AIDE_WORKSPACE_ID>/aide/2/frontend` and stays there. That is how to run one against
+a stand-in relay on the same machine, and how its tests run against the test peer below:
+
+```sh
+AIDE_RELAY_URL=http://127.0.0.1:8787 AIDE_WORKSPACE_ID=ws_local SOFTMAX_TOKEN=anything ./my-app
+```
+
+`AideOptions::relay` and `AideOptions::workspaceId` are the same two in code.
+
+### Build and test
+
+With Qt 6 and its WebSockets module, CMake, Node 24 and `npm ci` at the root of this repository (the test peer
+needs `ws`):
+
+```sh
+cmake -S qt -B qt/build -G Ninja
+cmake --build qt/build
+ctest --test-dir qt/build --output-on-failure
+```
+
+A host adds it with `add_subdirectory(aide-sdk/qt)` and links `softmax_aide`; the tests are built only when `qt/`
+is the top project. The sources also take Qt 5.15 (`-DSOFTMAX_AIDE_QT_MAJOR=5`), which CI does not build.
+
+`qt/tests/test_cogent_peer.cpp` starts the test peer below with Node and runs the conventional test app
+([`qt/tests/test_app.h`](qt/tests/test_app.h)) through its whole default script. `qt/tests/test_workspaces.cpp`
+checks the workspace lookup and wake against a scripted platform API in the same process, and what the client
+makes of a refused credential, an account without a workspace and options or names it cannot use.
+
 ## Runtimes
 
 The core has no DOM, React, cookie, or browser-storage dependency. It uses standard JavaScript APIs:
@@ -384,23 +485,10 @@ cd nim
 nim r --path:src --path:../../windy/src tests/test_workspaces.nim
 nim r --path:src --path:../../windy/src tests/test_relay_peer.nim
 ```
-The Qt client, for C++ programs with a Qt event loop, with Qt 6 (or 5.15) and its WebSockets module, CMake, and
-the same `npm ci`:
-
-```sh
-cmake -S qt -B qt/build
-cmake --build qt/build
-ctest --test-dir qt/build --output-on-failure
-```
-
-A host adds it with `add_subdirectory(aide-sdk/qt)` and links `softmax_aide`. Like the Nim client it is only the
-protocol: the network is Qt's (`QWebSocket`, `QNetworkAccessManager`), and it does no sign-in. It uses the
-credential `softmax login` saved, finds the account's workspace, wakes it when stopped, and reports through
-signals (`bound`, `lost`, `answered`, `refused`, `notified`, `requested`).
 
 `rust/tests/native_auth.rs` checks sign-in and the workspace lifecycle against a scripted platform API.
 `rust/tests/relay_peer.rs` starts the peer below with Node and drives the Rust client through it, and
-`nim/tests/test_relay_peer.nim` does the same for the Nim client, and `qt/tests/test_relay_peer.cpp` for the Qt client.
+`nim/tests/test_relay_peer.nim` does the same for the Nim client.
 
 ## One test peer for every client
 
