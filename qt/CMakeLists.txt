@@ -1,4 +1,4 @@
-# The AIDE client for Qt programs, as a static library a host adds with
+# The AIDE 2 client for Qt programs, as a static library a host adds with
 # add_subdirectory. It builds with Qt 5.15 or Qt 6: set SOFTMAX_AIDE_QT_MAJOR
 # to the one the host uses, or leave it unset to take Qt 6 when it is found.
 
@@ -18,9 +18,11 @@ set(_qt Qt${SOFTMAX_AIDE_QT_MAJOR})
 find_package(${_qt} REQUIRED COMPONENTS Core Network WebSockets)
 
 add_library(softmax_aide STATIC
-	include/softmax_aide/AideLink.h
+	include/softmax_aide/Aide.h
 	include/softmax_aide/Workspaces.h
-	src/AideLink.cpp
+	src/Aide.cpp
+	src/AideChat.cpp
+	src/Aide_p.h
 	src/Workspaces.cpp
 )
 set_target_properties(softmax_aide PROPERTIES AUTOMOC ON POSITION_INDEPENDENT_CODE ON)
@@ -31,10 +33,11 @@ target_link_libraries(softmax_aide PUBLIC ${_qt}::Core ${_qt}::Network ${_qt}::W
 # The tests build only when this is the top project, not inside a host.
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
 	enable_testing()
-	foreach(test test_workspaces test_relay_peer)
+	foreach(test test_workspaces test_cogent_peer)
 		add_executable(${test} tests/${test}.cpp)
 		target_link_libraries(${test} PRIVATE softmax_aide)
 		target_compile_definitions(${test} PRIVATE SDK_ROOT="${CMAKE_CURRENT_SOURCE_DIR}/..")
 		add_test(NAME ${test} COMMAND ${test})
+		set_tests_properties(${test} PROPERTIES TIMEOUT 180)
 	endforeach()
 endif()
