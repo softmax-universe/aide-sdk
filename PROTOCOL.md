@@ -97,9 +97,9 @@ not run an `act` twice for one `id` it has already answered on this connection.
 
 ## Registration: `hello`
 
-App to cogent, a request. The app sends it as its first frame after the binding, again each time presence turns
-true, and again whenever its sensors or actuators change. Each `hello` replaces the one before it on this
-connection.
+App to cogent, a request. The app sends it as its first frame after the binding (which wakes a sleeping
+workspace), again each time presence turns from false to true, and again whenever its sensors or actuators change
+while the cogent is present. Each `hello` replaces the one before it on this connection.
 
 ```json
 {
@@ -135,8 +135,8 @@ connection.
 ```
 
 - `app.id` is required and names the program, the same on every run. The rest of `app` is optional.
-- `coworld` is optional: the Softmax coworld, and the league in it, that this app is a client of. An app that is no
-  coworld leaves it out.
+- `coworld` is optional: the Softmax coworld that this app is a client of, and optionally the league in it. An app
+  that is no coworld leaves it out.
 - `guide` is optional prose, at most 32 KiB.
 - A sensor has a `name` (unique among the app's sensors), a `description`, and at least one of `subscribe` and
   `pull`. `value` is an optional JSON Schema of what it reports.
@@ -196,7 +196,7 @@ it is a question, and the cogent waits for the answer.
   no other way to answer. An `inference_unavailable` error means the message was not taken.
 - `chat.history`: messages with `seq` greater than `after_seq` (default 0), oldest first, at most `limit` (default
   and maximum 200). `more` says whether later ones remain. The SDK calls it after each `hello`, because messages
-  pushed while it was away are not sent again.
+  pushed while it was away are not sent again. To show only the newest, it asks after `last_seq` less a count.
 - `chat.cancel`: stop the work on the thread's newest message.
 - `chat.message`: every message added to the thread, the person's own included, so that two apps open on one
   thread show the same thing. When a `seq` is skipped the SDK reads the history.
@@ -212,7 +212,8 @@ Cogent to app, a request.
 ```
 
 Result: `{ "result": <any JSON value> }`; `{}` when the actuator has nothing to say. Errors: `not_found`,
-`invalid`, `failed`, `forbidden`, `busy`.
+`invalid`, `failed`, `forbidden`, `busy`, and `too_large` when the result does not fit in a frame (the actuator
+has run all the same).
 
 A way to do several things in one request is the app's to offer, as an actuator that takes a list.
 
@@ -226,7 +227,8 @@ replaces the first.
 ```
 
 Result: `{ "interval_ms": 500 }`, the interval the app will keep, which is the larger of what was asked and the
-sensor's `min_interval_ms`. Errors: `not_found` (no such sensor, or it has no `subscribe`).
+sensor's `min_interval_ms`. Without `interval_ms` the minimum is meant. Errors: `not_found` (no such sensor, or it
+has no `subscribe`), `invalid` (the interval is not a number of milliseconds).
 
 `unsubscribe` takes `{ "sensor": "transport" }` and answers `{}`.
 
