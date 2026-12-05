@@ -6,7 +6,7 @@
 #include <QTcpServer>
 #include <QTcpSocket>
 
-#include "softmax_aide/AideLink.h"
+#include "softmax_aide/Aide.h"
 #include "testing.h"
 
 using namespace softmax::aide;
@@ -18,7 +18,7 @@ const QString WorkspaceId = QStringLiteral("58bda2da-38b3-4d5e-9f3a-0c1d2e3f4a5b
 const QString Lookup = QStringLiteral("GET /api/observatory/v2/hermes");
 const QString Resume = QStringLiteral("PUT /api/observatory/v2/cogents/ply_1/hermes/lifecycle");
 const QString Frontend = QStringLiteral("GET /api/observatory/v2/workspaces/") + WorkspaceId
-	+ QStringLiteral("/aide/1.0.0/frontend");
+	+ QStringLiteral("/aide/2/frontend");
 
 struct Seen
 {
@@ -129,9 +129,18 @@ void readingAWorkspace()
 	// The socket opens on the API's own host for Softmax itself, because
 	// softmax.com forwards only an upgrade that carries a credential.
 	CHECK(socketUrl(DefaultServer, WorkspaceId).toString()
-		== "wss://softmax-api.softmax.com/v2/workspaces/" + WorkspaceId + "/aide/1.0.0/frontend");
+		== "wss://softmax-api.softmax.com/v2/workspaces/" + WorkspaceId + "/aide/2/frontend");
 	CHECK(socketUrl("http://127.0.0.1:8787/api", WorkspaceId).toString()
-		== "ws://127.0.0.1:8787/api/observatory/v2/workspaces/" + WorkspaceId + "/aide/1.0.0/frontend");
+		== "ws://127.0.0.1:8787/api/observatory/v2/workspaces/" + WorkspaceId + "/aide/2/frontend");
+	// A stand-in relay serves the path under its own address, whatever the server is.
+	for (const QString& relay : {QStringLiteral("http://127.0.0.1:9000"), QStringLiteral("ws://127.0.0.1:9000/")})
+	{
+		CHECK(socketUrl(DefaultServer, WorkspaceId, relay).toString()
+			== "ws://127.0.0.1:9000/v2/workspaces/" + WorkspaceId + "/aide/2/frontend");
+	}
+	CHECK(socketUrl(DefaultServer, WorkspaceId, "https://relay.example/prefix").toString()
+		== "wss://relay.example/prefix/v2/workspaces/" + WorkspaceId + "/aide/2/frontend");
+	CHECK(socketUrl(DefaultServer, WorkspaceId, "relay.example").isEmpty());
 	for (const int status : {401, 403})
 	{
 		CHECK(workspaceOf(status, "{}").outcome == WorkspaceAnswer::SignedOut);
@@ -144,14 +153,28 @@ void readingAWorkspace()
 	CHECK(socketUrl("http://127.0.0.1:8787/api", "a/../b").isEmpty());
 }
 
+// A link to the account's own workspace on `server`, as an app makes it.
+AideOptions optionsFor(const QString& server, const QString& token = Token)
+{
+	AideOptions options;
+	options.app.id = "aide_test_app";
+	options.server = server;
+	options.workspaceId.clear();
+	options.relay.clear();
+	options.credential = [token] { return token; };
+	return options;
+}
+
 void aLinkFindsAndWakesTheWorkspaceItself()
 {
 	// The script has no relay, so the upgrade is refused: what matters here is
 	// the order of the requests and that the upgrade carries no credential.
 	Platform platform({{Lookup, {200, record("suspended")}}, {Resume, {200, record("provisioning")}}});
-	AideLink link(Token, platform.server());
-	link.open();
-	const auto saying = [&link] { return link.status(); };
+	Aide aide(optionsFor(platform.server()));
+	QStringList said;
+	QObject::connect(&aide, &Aide::connectionChanged, [&said](const AideConnection& connection) { said.append(connection.status); });
+	aide.open();
+	const auto saying = [&aide] { return aide.connection().status; };
 	settle([&] { return platform.m_seen.size() == 3; }, saying);
 	CHECK(platform.calls() == QStringList({Lookup, Resume, Frontend}));
 	CHECK(platform.m_seen[0].authorization == "Bearer " + Token);
@@ -160,72 +183,122 @@ void aLinkFindsAndWakesTheWorkspaceItself()
 	// The upgrade names the protocol and carries no credential: that follows
 	// in the socket's first frame.
 	CHECK(platform.m_seen[2].authorization.isEmpty());
-	CHECK(platform.m_seen[2].protocol == "aide.1.0.0");
-	settle([&] { return !link.status().startsWith("Connecting"); }, saying);
-	CHECK(!link.isBound() && !link.isSignedOut());
-	link.close();
+	CHECK(platform.m_seen[2].protocol == "aide.2");
+	settle([&] { return !saying().startsWith("Connecting"); }, saying);
+	CHECK(said.mid(0, 3) == QStringList({"Finding your cogent...", "Waking your cogent...", "Connecting to your cogent..."}));
+	CHECK(aide.connection().socket == AideConnection::Connecting && !aide.connection().error);
+	aide.close();
+	CHECK(aide.connection().socket == AideConnection::Closed);
 }
 
 void aRunningWorkspaceIsNotResumed()
 {
 	Platform platform({{Lookup, {200, record("ready")}}});
-	AideLink link(Token, platform.server());
-	link.open();
-	settle([&] { return platform.m_seen.size() == 2; }, [&link] { return link.status(); });
+	Aide aide(optionsFor(platform.server()));
+	aide.open();
+	settle([&] { return platform.m_seen.size() == 2; }, [&aide] { return aide.connection().status; });
 	CHECK(platform.calls() == QStringList({Lookup, Frontend}));
-	link.close();
 }
 
-void aLinkStopsWhenSoftmaxRefusesTheCredential()
+void aWorkspaceThatIsNamedIsNotLookedUp()
 {
+	// With a relay and a workspace id, nothing is asked of Softmax: the socket opens on the relay.
+	Platform relay({});
+	Platform softmax({{Lookup, {200, record("ready")}}});
+	AideOptions options = optionsFor(softmax.server());
+	options.relay = QStringLiteral("http://127.0.0.1:%1").arg(QUrl(relay.server()).port());
+	options.workspaceId = WorkspaceId;
+	Aide aide(options);
+	aide.open();
+	settle([&] { return relay.m_seen.size() == 1; }, [&aide] { return aide.connection().status; });
+	CHECK(relay.calls() == QStringList({"GET /v2/workspaces/" + WorkspaceId + "/aide/2/frontend"}));
+	CHECK(relay.m_seen[0].authorization.isEmpty() && relay.m_seen[0].protocol == "aide.2");
+	CHECK(softmax.m_seen.isEmpty());
+}
+
+void aRefusedCredentialIsAskedForAgain()
+{
+	// Softmax refuses the first credential. The link says so, and the next
+	// attempt asks for the credential again: the person may have signed in.
 	Platform platform({{Lookup, {401, "{}"}}});
-	AideLink link(Token, platform.server());
-	link.open();
-	settle([&] { return link.isSignedOut(); }, [&link] { return link.status(); });
-	CHECK(link.status() == "Not signed in to Softmax. Run `softmax login`.");
-	idle(1500);
-	CHECK(platform.calls() == QStringList({Lookup})); // A refused credential is not retried.
-	// Without a credential nothing is asked at all.
+	AideOptions options = optionsFor(platform.server());
+	int asked = 0;
+	options.credential = [&asked] { return ++asked == 1 ? QStringLiteral("stale-credential") : Token; };
+	Aide aide(options);
+	aide.open();
+	const auto saying = [&aide] { return aide.connection().status; };
+	settle([&] { return aide.connection().error.has_value(); }, saying);
+	CHECK(aide.connection().error->kind == "unauthorized");
+	CHECK(saying() == "Not signed in to Softmax. Run `softmax login`.");
+	settle([&] { return platform.m_seen.size() == 2; }, saying);
+	CHECK(platform.m_seen[0].authorization == "Bearer stale-credential");
+	CHECK(platform.m_seen[1].authorization == "Bearer " + Token && asked == 2);
+	aide.close();
+
+	// Without a credential nothing is asked of Softmax at all.
 	Platform silent({{Lookup, {200, record("ready")}}});
-	AideLink unsignedLink(QString(), silent.server());
-	unsignedLink.open();
+	Aide unsignedAide(optionsFor(silent.server(), QString()));
+	unsignedAide.open();
 	idle(300);
-	CHECK(unsignedLink.isSignedOut() && silent.m_seen.isEmpty());
+	CHECK(unsignedAide.connection().error && unsignedAide.connection().error->kind == "unauthorized");
+	CHECK(silent.m_seen.isEmpty());
 }
 
 void anAccountWithoutACogentIsTold()
 {
 	Platform platform({{Lookup, {200, "null"}}});
-	AideLink link(Token, platform.server());
-	link.open();
-	settle([&] { return link.status().contains("no cogent yet"); }, [&link] { return link.status(); });
-	CHECK(!link.isSignedOut());
-	link.close();
+	Aide aide(optionsFor(platform.server()));
+	aide.open();
+	settle([&] { return aide.connection().status.contains("no cogent yet"); }, [&aide] { return aide.connection().status; });
+	CHECK(aide.connection().error->kind == "workspace_missing");
 }
 
 void aCredentialThatCouldNotBeAHeaderIsNotSent()
 {
 	Platform platform({{Lookup, {200, record("ready")}}});
-	AideLink link(QStringLiteral("x\r\nHost: elsewhere"), platform.server());
-	link.open();
+	Aide aide(optionsFor(platform.server(), QStringLiteral("x\r\nHost: elsewhere")));
+	aide.open();
 	idle(300);
-	CHECK(link.isSignedOut() && platform.m_seen.isEmpty());
+	CHECK(aide.connection().error->kind == "unauthorized" && platform.m_seen.isEmpty());
 }
 
-void aCallBeforeBindingIsRefusedAsClosed()
+void optionsThatCannotConnectAreRefused()
 {
-	Platform platform({{Lookup, {200, "null"}}});
-	AideLink link(Token, platform.server());
-	link.open();
-	QString kind;
-	const QString id = link.taskCancel("urgent", [&kind](const QJsonValue&, const AideError* error) {
-		CHECK(error != nullptr);
-		kind = error->kind;
-	});
-	CHECK(kind.isEmpty()); // The caller has the id before the answer.
-	settle([&] { return !kind.isEmpty(); });
-	CHECK(kind == "closed" && !id.isEmpty());
-	link.close();
+	AideOptions nameless = optionsFor("http://127.0.0.1:1/api");
+	nameless.app.id.clear();
+	AideOptions wordy = optionsFor("http://127.0.0.1:1/api");
+	wordy.guide = QString(33 * 1024, QLatin1Char('x'));
+	for (const AideOptions& options : {nameless, wordy, optionsFor("softmax.com/api")})
+	{
+		Aide aide(options);
+		aide.open();
+		CHECK(aide.connection().socket == AideConnection::Closed);
+		CHECK(aide.connection().error && aide.connection().error->kind == "invalid");
+		CHECK(aide.connection().status == aide.connection().error->message);
+	}
+}
+
+void aRegistrationNeedsNamesAndParts()
+{
+	Aide aide(optionsFor("http://127.0.0.1:1/api"));
+	const auto nothing = [](const QJsonValue&) { return AideResult(); };
+	CHECK(aide.addActuator({"set_volume", "Sets the volume.", {}, {}, nothing}));
+	CHECK(!aide.addActuator({"set_volume", "Sets it again.", {}, {}, nothing}));
+	CHECK(!aide.addActuator({"Set-Volume", "Not a name.", {}, {}, nothing}));
+	CHECK(!aide.addActuator({"mute", "Does nothing at all.", {}, {}, {}}));
+	CHECK(aide.addSensor({"volume", "The volume.", AideSubscribe::state(100, [] { return QJsonValue(1); }), {}, {}}));
+	CHECK(!aide.addSensor({"volume", "The volume again.", AideSubscribe::events(100), {}, {}}));
+	CHECK(!aide.addSensor({"nothing", "Neither pushed nor pulled.", {}, {}, {}}));
+	CHECK(!aide.addSensor({"unread", "A state nobody reads.", AideSubscribe::state(100, {}), {}, {}}));
+	CHECK(aide.removeSensor("volume") && !aide.removeSensor("volume"));
+	CHECK(aide.removeActuator("set_volume") && !aide.removeActuator("set_volume"));
+	// Without a connection these do nothing, and a message waits for one.
+	aide.sensorChanged("volume");
+	aide.sensorEvent("volume", 1);
+	const QString id = aide.chat()->send("Hello");
+	CHECK(aide.chat()->pending().size() == 1 && aide.chat()->pending().at(0).id == id);
+	aide.chat()->discard(id);
+	CHECK(aide.chat()->pending().isEmpty());
 }
 
 } // namespace
@@ -237,10 +310,12 @@ int main(int argc, char** argv)
 	readingAWorkspace();
 	aLinkFindsAndWakesTheWorkspaceItself();
 	aRunningWorkspaceIsNotResumed();
-	aLinkStopsWhenSoftmaxRefusesTheCredential();
+	aWorkspaceThatIsNamedIsNotLookedUp();
+	aRefusedCredentialIsAskedForAgain();
 	anAccountWithoutACogentIsTold();
 	aCredentialThatCouldNotBeAHeaderIsNotSent();
-	aCallBeforeBindingIsRefusedAsClosed();
-	std::puts("PASS workspaces: saved credential, lookup, resume, refused credential, no cogent");
+	optionsThatCannotConnectAreRefused();
+	aRegistrationNeedsNamesAndParts();
+	std::puts("PASS workspaces: saved credential, lookup, resume, a named workspace on a relay, refused credential, no cogent, options, registration");
 	return 0;
 }

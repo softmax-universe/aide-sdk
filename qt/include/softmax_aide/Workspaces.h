@@ -1,6 +1,7 @@
 // Whose credential to use and which workspace it opens. There is no sign-in
 // here: the credential is the one the `softmax login` command saved. Nothing
-// here touches the network: the link makes the requests these describe.
+// here touches the network: `Aide` makes the requests these describe. They
+// are HTTP requests to the Softmax API, not AIDE.
 
 #pragma once
 
@@ -64,10 +65,14 @@ QUrl resumeUrl(const QString& server, const Workspace& workspace);
 
 inline const QByteArray ResumeBody = QByteArrayLiteral(R"({"desired_state":"running"})");
 
-// Where a frontend's socket to the workspace's relay opens. softmax.com
-// forwards a WebSocket upgrade only when it carries a header or a session
-// cookie, and this client's carries neither: its credential is the first
-// frame. So for the default server the socket opens on the API's own host.
-QUrl socketUrl(const QString& server, const QString& workspaceId);
+// Where an app's socket to the workspace's relay opens. softmax.com forwards
+// a WebSocket upgrade only when it carries a header or a session cookie, and
+// this client's carries neither: its credential is the first frame. So for
+// the default server the socket opens on the API's own host.
+//
+// `relay` names another relay to open it on, as `http(s)://` or `ws(s)://`
+// with an optional path prefix: a local stand-in, which serves the same path
+// under its own address. Empty when the id or the relay cannot make an address.
+QUrl socketUrl(const QString& server, const QString& workspaceId, const QString& relay = {});
 
 } // namespace softmax::aide
