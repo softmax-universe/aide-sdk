@@ -394,9 +394,8 @@ has it, under `/observatory`.
 [treeform/windy#221](https://github.com/treeform/windy/pull/221); its master is what the tests run against. The
 socket needs no request header from windy. Two things windy does not do yet, on Linux and macOS, are visible here:
 
-- It does not answer a close frame: it hangs up. A relay that closes with 1008 therefore records a lost socket
-  (1006), which is why the peer's `auth_refused` step fails against windy's master while the 27 others pass. With
-  the close frame echoed in `windy/http.nim` all 28 pass.
+- It does not answer a close frame: it hangs up, so a relay that closes a socket records it as lost (1006), not
+  as closed with the code it sent.
 - It does not say with which code a socket closed. So a link cannot tell a refused credential from a relay that
   restarted before binding: its status says the relay closed the connection and suggests `softmax login`, and it
   tries again.

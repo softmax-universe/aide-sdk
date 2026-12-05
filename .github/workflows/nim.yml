@@ -59,7 +59,6 @@ jobs:
           echo "WINDY=$PWD/windy/src" >> "$GITHUB_ENV"
       - run: nim check --hints:off -d:ssl --path:"$WINDY" src/softmax_aide.nim
       - run: nim r --hints:off --path:src --path:"$WINDY" tests/test_workspaces.nim
-      # The peer's whole default script. Its auth_refused step needs a windy that answers a close frame:
-      # one that hangs up instead makes the peer record 1006 where it sent 1008.
+      # The peer's whole default script.
       - run: nim r --hints:off --path:src --path:"$WINDY" tests/test_cogent_peer.nim
       - run: nim r --hints:off --path:src --path:"$WINDY" tests/test_link_scenarios.nim

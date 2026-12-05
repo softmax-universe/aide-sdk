@@ -63,11 +63,6 @@ discard peer.waitForExit()
 for step in report["steps"]:
   if not step["ok"].getBool:
     echo "FAIL ", step["name"].getStr, ": ", step["error"].getStr
-    if step["name"].getStr == "auth_refused" and
-        "1006" in step["error"].getStr:
-      echo "  The relay closed the socket with 1008 and windy hung up ",
-        "without answering the close frame, so the peer saw the socket ",
-        "lost. This step needs a windy that completes the closing handshake."
 doAssert report["ok"].getBool, "the default script did not pass"
 doAssert report["steps"].len == 28
 
