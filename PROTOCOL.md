@@ -40,6 +40,8 @@ HTTP carries a PUT or a GET.
 ### What the relay does
 
 The relay carries any JSON object from an app to the cogent and back. It checks nothing in a frame except its size.
+It closes a socket that sends a binary frame (code 1003) or a frame over the limit (1009), and drops a text frame
+that is not one JSON object. It refuses an upgrade that does not ask for exactly `aide.2`.
 It originates four frames and no others:
 
 - The binding, above.
@@ -49,7 +51,8 @@ It originates four frames and no others:
 - A refusal, when an app sends a request (a frame with both `id` and `method`) while no cogent is connected:
   `{"jsonrpc":"2.0","id":<id>,"error":{"code":-32000,"message":"...","data":{"code":"starting","retry_after_ms":2000}}}`.
   The `data.code` is `starting` (the workspace is being woken; send the same request again, with the same id, after
-  `retry_after_ms` or when presence turns true), `paused` (its owner paused it) or `gone` (it no longer exists).
+  `retry_after_ms` or when presence turns true), `paused` (its owner paused it), `gone` (it no longer exists),
+  `forbidden` (this person may not use it) or `unavailable` (the relay could not find out; try again).
   A request from an app is what wakes a sleeping workspace. Frames without an `id` sent while no cogent is connected
   are dropped.
 
@@ -57,8 +60,11 @@ The relay keeps no record of requests in flight: it does not time them out, coun
 left. Each side sets its own time limit on a request it made.
 
 Frames to and from the cogent are wrapped, because one cogent serves many apps:
-`{"frontend_id":"<uuid>","message":{...}}`. The relay tells the cogent an app left with
-`{"frontend_id":"<uuid>","message":{"jsonrpc":"2.0","method":"frontend.closed"}}`.
+`{"frontend_id":"<uuid>","message":{...}}`. The relay adds a `trace_context` object to the wrapper it sends, which
+the cogent may send back on its answer or leave out. A wrapped frame may be up to 256 bytes larger than
+`max_message_bytes`, so the cogent's socket must accept that much. The relay tells the cogent an app left with
+`{"frontend_id":"<uuid>","message":{"jsonrpc":"2.0","method":"frontend.closed"}}`. If a second cogent binds, it
+replaces the first, whose socket is closed.
 
 ## Envelope
 
@@ -80,7 +86,7 @@ An error is `{"code":-32000,"message":"<for a person or a model to read>","data"
 | `too_large` | The answer would not fit in one frame. |
 | `unsupported` | The receiver does not know the method. |
 | `inference_unavailable` | The cogent cannot think now. `data.reason` is `budget_exhausted`, `rate_limited` or `provider_unavailable`; `data.until` may give a time. |
-| `starting`, `paused`, `gone` | From the relay only, as above. |
+| `starting`, `paused`, `gone`, `unavailable` | From the relay only, as above. |
 
 A side that receives a method it does not know answers `unsupported` (a request) or ignores it (a notification). A
 side ignores members of `params` or `result` it does not know. This is how the protocol grows.
