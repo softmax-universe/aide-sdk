@@ -6,9 +6,6 @@ import std/[json, options, os, strutils]
 
 const
   DefaultServer* = "https://softmax.com/api"
-  # The API's own host, which the `softmax` command also knows. It serves the
-  # same routes as the server above without the `/observatory` prefix.
-  DefaultApiHost* = "https://softmax-api.softmax.com"
 
 type
   SignedOutError* = object of CatchableError
@@ -114,14 +111,9 @@ proc isRelay*(server: string): bool =
 
 proc socketUrl*(server, workspaceId: string): string =
   ## Where an app's socket to the workspace's relay opens. It carries no
-  ## credential: that is the socket's first frame.
-  ##
-  ## softmax.com forwards a WebSocket upgrade only when it carries a header
-  ## or a session cookie, and this one carries neither, so for the default
-  ## server the socket opens on the API's own host. Another Softmax server
-  ## has the API under `/observatory`. A relay's own address is used as it is.
+  ## credential: that is the socket's first frame. A Softmax server has the
+  ## API under `/observatory`. A relay's own address is used as it is.
   let api =
     if server.isRelay: server
-    elif server == DefaultServer: "wss" & DefaultApiHost[5 .. ^1]
     else: "ws" & server[4 .. ^1] & "/observatory" # http to ws, https to wss.
   api & "/v2/workspaces/" & segment(workspaceId) & "/aide/2/frontend"

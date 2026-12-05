@@ -126,10 +126,9 @@ void readingAWorkspace()
 	CHECK(!workspaceOf(200, record("ready")).workspace.stopped());
 	CHECK(resumeUrl("https://softmax.example/api", found.workspace).toString()
 		== "https://softmax.example/api/observatory/v2/cogents/ply_1/hermes/lifecycle");
-	// The socket opens on the API's own host for Softmax itself, because
-	// softmax.com forwards only an upgrade that carries a credential.
+	// The socket opens on the server it was given, Softmax itself included.
 	CHECK(socketUrl(DefaultServer, WorkspaceId).toString()
-		== "wss://softmax-api.softmax.com/v2/workspaces/" + WorkspaceId + "/aide/2/frontend");
+		== "wss://softmax.com/api/observatory/v2/workspaces/" + WorkspaceId + "/aide/2/frontend");
 	CHECK(socketUrl("http://127.0.0.1:8787/api", WorkspaceId).toString()
 		== "ws://127.0.0.1:8787/api/observatory/v2/workspaces/" + WorkspaceId + "/aide/2/frontend");
 	// A stand-in relay serves the path under its own address, whatever the server is.

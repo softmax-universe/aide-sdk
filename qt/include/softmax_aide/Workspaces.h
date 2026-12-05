@@ -13,9 +13,6 @@ namespace softmax::aide {
 
 // The server `softmax login` signs in to unless SOFTMAX_API_URL names another.
 inline const QString DefaultServer = QStringLiteral("https://softmax.com/api");
-// The API's own host, which the `softmax` command also knows. It serves the
-// same routes as the server above without the `/observatory` prefix.
-inline const QString DefaultApiHost = QStringLiteral("https://softmax-api.softmax.com");
 
 struct Workspace
 {
@@ -65,10 +62,8 @@ QUrl resumeUrl(const QString& server, const Workspace& workspace);
 
 inline const QByteArray ResumeBody = QByteArrayLiteral(R"({"desired_state":"running"})");
 
-// Where an app's socket to the workspace's relay opens. softmax.com forwards
-// a WebSocket upgrade only when it carries a header or a session cookie, and
-// this client's carries neither: its credential is the first frame. So for
-// the default server the socket opens on the API's own host.
+// Where an app's socket to the workspace's relay opens: on `server`, under
+// `/observatory`. It carries no credential: that is the socket's first frame.
 //
 // `relay` names another relay to open it on, as `http(s)://` or `ws(s)://`
 // with an optional path prefix: a local stand-in, which serves the same path
