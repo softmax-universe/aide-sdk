@@ -414,9 +414,13 @@ A host adds it with `add_subdirectory(aide-sdk/qt)` and links `softmax_aide`; th
 is the top project. The sources also take Qt 5.15 (`-DSOFTMAX_AIDE_QT_MAJOR=5`), which CI does not build.
 
 `qt/tests/test_cogent_peer.cpp` starts the test peer below with Node and runs the conventional test app
-([`qt/tests/test_app.h`](qt/tests/test_app.h)) through its whole default script. `qt/tests/test_workspaces.cpp`
-checks the workspace lookup and wake against a scripted platform API in the same process, and what the client
-makes of a refused credential, an account without a workspace and options or names it cannot use.
+([`qt/tests/test_app.h`](qt/tests/test_app.h)) through its whole default script. `qt/tests/test_client.cpp` drives
+the same peer call by call, through `qt/tests/peer-driver.mjs`, for what that script does not reach: a
+registration that changes, which subscriptions it keeps, events nobody watches, a pull answered later, what an
+actuator throws, a message or a reading too large for a frame, a workspace that is `paused` or `gone`, retry and
+discard, and `close`. `qt/tests/test_workspaces.cpp` checks the workspace lookup and wake against a scripted
+platform API in the same process, and what the client makes of a refused credential, an account without a
+workspace and options or names it cannot use.
 
 ## Runtimes
 
