@@ -117,7 +117,7 @@ try {
   assert.equal(refused.status, 502)
   assert.equal(refused.headers.get('set-cookie'), null)
   redirectWorkspace = true
-  await assert.rejects(client.current(), { kind: 'workspace_request_failed', status: 307 })
+  await assert.rejects(client.current(), (error) => error.kind === 'workspace_request_failed' && error.data.status === 307)
   assert(!requests.some(([, path]) => path === '/redirect-target'))
   const malformed = await auth.handle(new Request(website + '/softmax-cogent/sign-in?return=%2F%2F%5B'))
   assert.equal(malformed.status, 302)

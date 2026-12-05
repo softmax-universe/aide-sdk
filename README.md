@@ -185,6 +185,17 @@ no answer comes in 30 seconds or the relay answers `unavailable` (six tries, bac
 the workspace sleeps is what wakes it. The relay's `paused`, `gone` and `forbidden` are final: the send fails with
 that kind.
 
+**Long threads.** The first time the client reads a thread it takes only the newest 200 messages, so opening the
+app costs the same whatever the thread's age. After that it reads what was said since the newest message it
+holds. When the person scrolls back, `chat.earlier()` loads the page before the oldest message held:
+
+```ts
+const more = await chat.earlier() // up to 200 older messages are now at the front of chat.messages
+if (!more) hideLoadEarlier() // the thread's first message is held
+```
+
+`onChange` fires for an earlier page; `onMessage` does not, being for messages that join the end.
+
 A message that could not be delivered, or that was refused (as when the cogent cannot think now:
 `inference_unavailable`), stays in `chat.pending` with its `error`, and `send`'s promise rejects with it.
 `chat.retry(id)` sends it again and `chat.discard(id)` drops it. Because the failure is on the pending message, a
