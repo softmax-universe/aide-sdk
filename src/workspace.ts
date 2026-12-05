@@ -99,7 +99,7 @@ export class AideWorkspaceClient {
   /**
    * Connects an app to this workspace's cogent. The caller owns the lifetime (`options.signal`) and supplies the
    * credential, which the client sends as the socket's first frame. `prepareUrl`, when given, may replace the
-   * address, as for a page that reaches the relay through its own proxy.
+   * address, as for a relay that is not Softmax's own.
    */
   connect(
     workspaceId: string,

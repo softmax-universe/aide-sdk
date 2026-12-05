@@ -214,8 +214,7 @@ export interface AideOptions {
   prepareUrl: () => string | Promise<string>
   /**
    * The credential, asked before every connection. The client sends it as the socket's first frame,
-   * `{"auth":{"token":...}}`, and nothing else until the relay binds. A page behind its own proxy passes whatever
-   * that proxy expects here; the proxy sends the real credential upstream.
+   * `{"auth":{"token":...}}`, and nothing else until the relay binds.
    */
   credential: () => string | Promise<string>
   app: AideApp

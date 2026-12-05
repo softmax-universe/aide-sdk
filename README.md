@@ -60,10 +60,9 @@ loss until the signal aborts. `aide.reconnect()` skips the current backoff.
 **The credential.** There is one way to prove who the person is: the first frame on the socket,
 `{"auth":{"token":"<credential>"}}`. The client sends it on every connection, before anything else, with what
 `credential()` returns then, and sends nothing more until the relay binds the socket. It puts no credential in a
-header, a cookie or the URL. A page must not hold an account-wide credential, so a page reaches the relay through
-its own site's proxy: `prepareUrl` returns the proxy's address, `credential` returns whatever that proxy expects
-(a session ticket, or any placeholder if the proxy knows the person by a cookie), and the proxy sends the real
-credential frame upstream in its place. If the relay closes the socket with code 1008, `connection.error` has the
+header, a cookie or the URL. A page is no different from any other app: it holds a token and sends it. A page on
+softmax.com gets one for the signed-in person from `POST /credentials`, which takes an expiry; a short one limits
+what a script injected into the page could take. If the relay closes the socket with code 1008, `connection.error` has the
 kind `unauthorized` and the next connection asks `credential()` again. If `prepareUrl` or `credential` throws, or
 there is no credential, the client stops: `connection.socket` becomes `closed` with the error.
 
@@ -256,10 +255,8 @@ Use `auth.workspaceClient(request)` in a website server route. On a signed-out r
 `{ kind: 'signed-in', client }`. Call `client.current()` or `client.ensureRunning()` directly. This client sends the
 session credential only to the configured Softmax API and rejects HTTP redirects.
 
-The credential never goes to the page. The site's own socket proxy reads it on the server with
-`auth.sessionCredential(request)`, opens the relay's socket, and sends `{"auth":{"token":<that credential>}}` as
-its first frame in place of whatever first frame the page sent; every later frame it passes on unchanged. This
-package does not include such a proxy.
+This helper is from before AIDE 2 and keeps the credential on the server, so it does not give the page the token
+its socket needs. It is reworked when the websites that use it move to AIDE 2.
 
 ## Native Rust client
 

@@ -34,8 +34,6 @@ HTTP carries a PUT or a GET.
   `{"binding":{"frontend_id":"<uuid>","version":"2","max_message_bytes":1048576}}` (the cogent gets `backend_id`
   in place of `frontend_id`). A side must not send a frame larger than `max_message_bytes`, and sends nothing
   between its credential and the binding.
-- A program that stands between a page and the relay, and knows the person by its own means (a cookie), sends the
-  credential frame itself and passes on the rest. What the page sends such a program is that program's business.
 
 ### What the relay does
 
@@ -99,9 +97,9 @@ not run an `act` twice for one `id` it has already answered on this connection.
 ## Registration: `hello`
 
 App to cogent, a request. The app sends it as its first frame after the binding (which wakes a sleeping
-workspace), again each time the relay announces `present: true` after that (the cogent's connection is a new one, which has
-not heard from this app), and again whenever its sensors or actuators change
-while the cogent is present. Each `hello` replaces the one before it on this connection.
+workspace), again each time the relay announces `present: true` after that (the cogent's connection is a new one,
+which has not heard from this app), and again whenever its sensors or actuators change while the cogent is
+present. Each `hello` replaces the one before it on this connection.
 
 ```json
 {
@@ -150,6 +148,8 @@ while the cogent is present. Each `hello` replaces the one before it on this con
   and `result`. A schema should give ranges and steps (`minimum`, `maximum`, `multipleOf`, `enum`) where they
   exist, so that a small model can choose a value.
 - Names match `^[a-z][a-z0-9_]{0,63}$`. `sensors` and `actuators` may be empty; an app with neither still chats.
+- A registration has at most 256 sensors and actuators together, and is at most 256 KiB as JSON; one over either
+  is refused `too_large`. `app.id`, `name`, `version` and `kind` are at most 128 characters each.
 
 The schemas are JSON Schema 2020-12 and are advice to the cogent. The cogent should check its own `act` and `pull`
 arguments against them before sending, to fail fast; the app remains the judge and answers `invalid` for what it
@@ -192,10 +192,11 @@ it is a question, and the cogent waits for the answer.
 | `chat.message` | cogent | notification | `{ thread, message }` | |
 | `chat.state` | cogent | notification | `{ thread, busy, activity?, error? }` | |
 
-- `chat.send`: the person's message. `context` is an optional JSON object saying what the person has in front of
-  them at that moment; its keys are the app's. The result means the cogent has the message, not that it has
-  answered. If the newest cogent message in the thread has `asks: true`, this message is the answer to it; there is
-  no other way to answer. An `inference_unavailable` error means the message was not taken.
+- `chat.send`: the person's message, at most 64 KiB of text (a cogent's message has the same limit; a longer one
+  is refused `invalid`). `context` is an optional JSON object saying what the person has in front of them at that
+  moment; its keys are the app's. The result means the cogent has the message, not that it has answered. If the
+  newest cogent message in the thread has `asks: true`, this message is the answer to it; there is no other way to
+  answer. An `inference_unavailable` error means the message was not taken.
 - `chat.history`: messages with `seq` greater than `after_seq` (default 0), oldest first, at most `limit` (default
   and maximum 200). `more` says whether later ones remain. The SDK calls it after each `hello`, because messages
   pushed while it was away are not sent again. To show only the newest, it asks after `last_seq` less a count.
