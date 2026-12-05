@@ -5,7 +5,7 @@
 ##
 ## Needs Node 24 and `npm ci` at the repository root. It needs no network.
 
-import std/[json, monotimes, os, osproc, posix, streams, strutils, times]
+import std/[json, monotimes, os, osproc, posix, streams, times]
 import softmax_aide
 import test_app
 
