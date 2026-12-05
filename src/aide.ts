@@ -473,9 +473,13 @@ const isMessage = (value: unknown): value is AideMessage =>
   typeof value.role === 'string' &&
   typeof value.text === 'string'
 
-/** The messages of a `chat.history` answer whose `seq` rises from above `after` to below `before`. */
-function pageOf(result: unknown, after: number, before = Infinity) {
+/**
+ * The messages of a `chat.history` answer whose `seq` rises from above `after` to below `before`. An answer for
+ * another thread than `thread`, which the client left while it waited, is no page at all.
+ */
+function pageOf(result: unknown, thread: string | undefined, after: number, before = Infinity) {
   const page = isObject(result) ? result : {}
+  if (page.thread !== thread) return undefined
   const messages: AideMessage[] = []
   for (const message of Array.isArray(page.messages) ? page.messages : []) {
     if (isMessage(message) && message.seq > (messages.at(-1)?.seq ?? after) && message.seq < before)
@@ -643,10 +647,10 @@ class Chat implements AideChat {
       for (;;) {
         this.readAgain = false
         const result = await this.link.ask('chat.history', { after_seq: this.lastSeq })
-        const page = pageOf(result, this.lastSeq)
-        this.append(page.messages)
-        this.setBusy(page.busy)
-        if (!(page.more && page.messages.length) && !this.readAgain) break
+        const page = pageOf(result, this.thread, this.lastSeq)
+        this.append(page?.messages ?? [])
+        this.setBusy(page?.busy)
+        if (!(page?.more && page.messages.length) && !this.readAgain) break
       }
     } catch {
       // The next `hello`, or the next skipped `seq`, reads it again.
@@ -681,17 +685,16 @@ class Chat implements AideChat {
   }
 
   async earlier() {
-    const { thread } = this
     const oldest = this.messages[0]?.seq ?? 1
     if (oldest <= 1) return false
     const after = Math.max(0, oldest - 1 - historyPage)
     const result = await this.link.ask('chat.history', { after_seq: after, limit: oldest - 1 - after })
+    const page = pageOf(result, this.thread, after, oldest)
     // Unless the list was replaced or extended backwards meanwhile, the page goes in front of it.
-    if (thread === this.thread && this.messages[0]?.seq === oldest) {
-      const { messages } = pageOf(result, after, oldest)
+    if (page && this.messages[0]?.seq === oldest) {
       // Nothing where messages should be means there is nothing to scroll back to.
-      if (!messages.length) return false
-      this.messages = messages.concat(this.messages)
+      if (!page.messages.length) return false
+      this.messages = page.messages.concat(this.messages)
       this.changed()
     }
     return (this.messages[0]?.seq ?? 1) > 1
