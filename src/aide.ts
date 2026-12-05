@@ -827,7 +827,7 @@ export class Aide {
   }
 
   /** Called with each new state of the link. Returns how to stop listening. */
-  onConnection(listener: (connection: AideConnection) => void) {
+  onConnection(listener: (connection: AideConnection) => void): () => void {
     this.connectionListeners.add(listener)
     return () => void this.connectionListeners.delete(listener)
   }
