@@ -64,7 +64,7 @@ for step in report["steps"]:
   if not step["ok"].getBool:
     echo "FAIL ", step["name"].getStr, ": ", step["error"].getStr
 doAssert report["ok"].getBool, "the default script did not pass"
-doAssert report["steps"].len == 28
+doAssert report["steps"].len == 29
 
 # The app's chat is the cogent's thread, each message once.
 doAssert messages.len == report["thread"]["messages"].len
@@ -92,4 +92,4 @@ for index, connection in report["connections"].getElems:
 for status in ["Connecting to your cogent...", "Waking your cogent...",
     "Connected to your cogent.", "The connection to your cogent closed."]:
   doAssert status in statuses, status & " was never the status: " & $statuses
-echo "PASS cogent peer: all 28 steps of the default script"
+echo "PASS cogent peer: all 29 steps of the default script"

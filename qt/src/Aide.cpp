@@ -11,6 +11,7 @@
 #include <QtMath>
 #include <algorithm>
 #include <exception>
+#include <limits>
 #include <utility>
 #if QT_VERSION >= QT_VERSION_CHECK(6, 4, 0)
 #include <QWebSocketHandshakeOptions>
@@ -602,7 +603,7 @@ void Aide::Private::registrationChanged()
 // Sends `hello`, and again while the workspace is starting or no answer comes. A later `hello` replaces it.
 void Aide::Private::greet(Greeting why)
 {
-	// A `hello` after presence turned true starts over; one for a changed registration keeps the
+	// A `hello` because the relay announced the cogent starts over (the one there now is a new connection); one for a changed registration keeps the
 	// subscriptions of the sensors still registered (a removed sensor's ended when it was removed).
 	if (why == AtPresence) { m_subscriptions.clear(); }
 	const QJsonObject body = registration();
@@ -668,11 +669,11 @@ void Aide::Private::notified(const QString& method, const QJsonObject& params)
 	}
 	const QJsonValue present = params.value(QLatin1String("present"));
 	if (method != QLatin1String("aide.presence") || !present.isBool()) { return; }
-	const Presence was = m_present;
+	const bool first = m_present == Unknown;
 	m_present = present.toBool() ? Here : Away;
 	if (m_present == Away)
 	{
-		// Presence turning false ends every subscription.
+		// The cogent leaving ends every subscription.
 		m_subscriptions.clear();
 		changeConnection([](AideConnection& next) {
 			next.present = false;
@@ -684,8 +685,8 @@ void Aide::Private::notified(const QString& method, const QJsonObject& params)
 		next.present = true;
 		next.workspace.clear();
 	});
-	// The relay's first word on presence is not a turn: the `hello` sent at the binding is already on its way.
-	if (was != Away) { return; }
+	// The relay's first word on presence needs no `hello`: the one sent at the binding is already on its way.
+	if (first) { return; }
 	++m_turns;
 	greet(AtPresence);
 	// After the `hello`, so that a request that waited for the cogent follows it.
@@ -849,7 +850,7 @@ void Aide::Private::schedule(const std::shared_ptr<Subscription>& held)
 	if (held->timer.isActive()) { return; }
 	const double wait = static_cast<double>(qMax(held->pushedAt, held->readAt)) + held->intervalMs - m_clock.elapsed();
 	// Even with nothing to wait for, a turn later: what the app changes or emits in one turn makes one push.
-	held->timer.start(qMax(0, qCeil(wait)));
+	held->timer.start(qCeil(qBound(0.0, wait, static_cast<double>(std::numeric_limits<int>::max()))));
 }
 
 void Aide::Private::push(const std::shared_ptr<Subscription>& held)

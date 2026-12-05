@@ -344,7 +344,7 @@ class Socket {
   code: number | undefined
   /** What the relay last said of the cogent; undefined until it has said. */
   present: boolean | undefined
-  /** Aborted, and replaced, each time presence turns true. */
+  /** Aborted, and replaced, each time the relay announces the cogent after its first word on presence. */
   presenceTurn = new AbortController()
   private readonly end = new AbortController()
   /** Aborted when the socket has closed. */
@@ -1029,7 +1029,7 @@ class Aide {
       this.helloQueued = false
       const socket = this.socket
       // Only while the cogent is present: with it away a request would wake the workspace, and the `hello` sent
-      // when presence turns true carries the registration as it is then. The subscriptions of the sensors still
+      // when the relay announces it carries the registration as it is then. The subscriptions of the sensors still
       // registered go on; a removed sensor's ended when it was removed.
       if (socket?.open && socket.present !== false) this.greet(socket)
     })
@@ -1078,16 +1078,14 @@ class Aide {
   private notified(socket: Socket, method: string, params: Record<string, unknown>) {
     if (method === 'chat.message' || method === 'chat.state') return this.talk.notified(method, params)
     if (method !== 'aide.presence' || typeof params.present !== 'boolean') return
-    const was = socket.present
+    const first = socket.present === undefined
     socket.present = params.present
-    if (!params.present) {
-      // Presence turning false ends every subscription, so the `hello` sent when it turns true starts with none.
-      for (const name of [...socket.subscriptions.keys()]) this.unsubscribe(socket, name)
-      return this.setConnection({ present: false, ready: false })
-    }
+    // Every word on presence ends every subscription: the cogent left, or the one there now is a new connection.
+    for (const name of [...socket.subscriptions.keys()]) this.unsubscribe(socket, name)
+    if (!params.present) return this.setConnection({ present: false, ready: false })
     this.setConnection({ present: true, workspace: undefined })
-    // The relay's first word on presence is not a turn: the `hello` sent at the binding is already on its way.
-    if (was !== false) return
+    // The relay's first word on presence needs no `hello`: the one sent at the binding is already on its way.
+    if (first) return
     this.greet(socket)
     // After the `hello`, so that a request that waited for the cogent follows it.
     socket.presenceTurn.abort()

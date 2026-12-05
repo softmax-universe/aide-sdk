@@ -756,20 +756,20 @@ proc notified(link: AideLink, name: string, params: JsonNode) =
   of "aide.presence":
     if not params.has("present", JBool):
       return
-    let was = link.presence
+    let first = link.presence == PresenceUnknown
     link.presence = if params["present"].getBool: CogentHere else: CogentAway
     link.state.present = link.presence == CogentHere
+    # Every word on presence ends every subscription: the cogent left, or the
+    # one there now is a new connection.
+    link.subscriptions.clear()
     if link.presence == CogentAway:
-      # Presence turning false ends every subscription.
-      link.subscriptions.clear()
       link.state.ready = false
       return
     link.state.workspace = ""
-    # The relay's first word on presence is not a turn: the `hello` sent at
+    # The relay's first word on presence needs no `hello`: the one sent at
     # the binding is already on its way.
-    if was != CogentAway:
+    if first:
       return
-    # A `hello` after presence turned true starts over.
     link.greet()
     # After the `hello`, so that a message that waited for the cogent
     # follows it.

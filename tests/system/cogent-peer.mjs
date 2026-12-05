@@ -46,7 +46,7 @@ export const defaultScriptSteps = [
   'auth_refused', 'handshake_refused', 'binding', 'hello_starting', 'hello', 'history_after_hello',
   'chat_send_lost_answer', 'history_catch_up', 'chat_message', 'history_after_gap', 'asks', 'chat_state',
   'chat_cancel', 'relay_unavailable', 'subscribe_below_minimum', 'subscribe_not_found', 'state_dedupe', 'event_batching',
-  'event_overflow', 'unsubscribe', 'sensor_with_both', 'presence_returns', 'pull_with_arguments', 'act_success',
+  'event_overflow', 'unsubscribe', 'sensor_with_both', 'presence_returns', 'cogent_replaced', 'pull_with_arguments', 'act_success',
   'act_errors', 'act_repeated_id', 'unsupported', 'too_large',
 ]
 
@@ -356,6 +356,10 @@ export async function startCogentPeer(options = {}) {
       present = value
       notifyAll('aide.presence', { present })
     },
+    /** Another cogent connection takes the workspace over: the relay announces the cogent again, with no absence between. */
+    replaceCogent() {
+      notifyAll('aide.presence', { present: true })
+    },
     /** Closes the bound app's socket, as a relay that restarts does. */
     closeApp(code = 1012) {
       const connection = current()
@@ -629,6 +633,15 @@ async function runDefaultScript(peer, steps) {
       check(isDeepStrictEqual(peer.senses('board')[from].frame.params, { sensor: 'board', seq: 1, value: { size: 3 } }),
         `the first push of board was ${show(peer.senses('board')[from].frame.params)}`)
       expectResult(await peer.pull('board', { row: 2 }), { value: { row: 2, cells: [2, 4, 6] } }, 'pull board row 2')
+    },
+    async cogent_replaced() {
+      mark = peer.mark()
+      peer.replaceCogent()
+      const hello = await peer.hello({ from: mark, timeoutMs: 1500 })
+      await peer.waitFor(frame => frame.method === 'chat.history', { from: peer.received.indexOf(hello), what: 'chat.history after the hello' })
+      // The new connection has subscribed to nothing, so the subscription made to the one before it is gone.
+      expectResult(await peer.act('set_counter', { count: 8 }), {}, 'act set_counter')
+      await quiet('counter', 400)
     },
     async presence_returns() {
       peer.setPresent(false)

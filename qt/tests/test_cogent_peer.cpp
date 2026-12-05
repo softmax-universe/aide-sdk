@@ -99,7 +99,7 @@ int main(int argc, char** argv)
 		std::fprintf(stderr, "FAILED %s: %s\n", qPrintable(step.value("name").toString()), qPrintable(step.value("error").toString()));
 	}
 	CHECK(failed == 0);
-	CHECK(steps.size() == 28 && report.value("ok").toBool() && done.value("ok").toBool() && process.exitCode() == 0);
+	CHECK(steps.size() == 29 && report.value("ok").toBool() && done.value("ok").toBool() && process.exitCode() == 0);
 
 	// The app's own list of the chat is the cogent's.
 	QJsonArray thread;
@@ -139,6 +139,6 @@ int main(int argc, char** argv)
 	// The script made nothing too large to push, and no sensor's read failed.
 	CHECK(errors.isEmpty());
 
-	std::puts("PASS cogent peer: all 28 steps of the default script, and the chat as the cogent has it");
+	std::puts("PASS cogent peer: all 29 steps of the default script, and the chat as the cogent has it");
 	return 0;
 }

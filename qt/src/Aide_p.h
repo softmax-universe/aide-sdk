@@ -67,7 +67,7 @@ public:
 	// Requests this client makes.
 	// The bound connection, or 0 when none is: a number no other connection has.
 	quint64 boundConnection() const { return m_bound ? m_attempt : 0; }
-	// How often presence has turned from false to true on this connection.
+	// How often the relay has announced the cogent on this connection, after its first word on presence.
 	int turns() const { return m_turns; }
 	// One delivery of a request on the bound connection. The same id again,
 	// while the first waits, is sent again and shares its answer. Always

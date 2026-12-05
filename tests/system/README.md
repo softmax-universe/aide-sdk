@@ -241,6 +241,7 @@ The steps, in order, by their names in the report. "The cogent" and "the relay" 
 | `unsubscribe` | `unsubscribe clicks` is answered `{}`. A click after it is not pushed for 500 ms. |
 | `sensor_with_both` | `subscribe board` pushes `{ "size": 3 }` with `seq` 1; `pull board {"row":2}` is answered `{ "value": { "row": 2, "cells": [2, 4, 6] } }`. |
 | `presence_returns` | Presence turns false, and 200 ms later true. The app sends `hello` within 1500 ms and `chat.history` after it. Its subscriptions are gone: `set_counter` to 7 pushes nothing for 400 ms. `subscribe counter` again pushes `{ "count": 7 }` with `seq` 1. |
+| `cogent_replaced` | The relay announces `present: true` again, with no `false` before it: another cogent connection took the workspace over. The app sends `hello` within 1500 ms and `chat.history` after it. The subscription to `counter` is gone: `set_counter` to 8 pushes nothing for 400 ms. |
 | `pull_with_arguments` | `pull document {"from":2,"to":4}` is answered `{ "value": { "lines": ["line 2", "line 3", "line 4"] } }`; with `from: "x"`, `invalid`; `pull nope`, and `pull counter`, which has no pull part, `not_found`. |
 | `act_success` | `act echo` with nested arguments is answered `{ "result": <the same> }`. |
 | `act_errors` | `act refuse` with each of the five kinds is answered with `{ "code": -32000, "message": <non-empty>, "data": { "code": <kind> } }`, `busy` with `retry_after_ms: 500`. `act nope` is answered `not_found`. |
