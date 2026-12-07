@@ -60,11 +60,13 @@ const steps = {
     expectResult(await peer.act('set_counter', { count: 5 }), {}, 'act set_counter')
     const push = await peer.sense('counter')
     check(isDeepStrictEqual(push.frame.params, { sensor: 'counter', seq: 2, value: { count: 5 } }), `counter pushed ${show(push.frame.params)}`)
-    // A sensor taken out leaves the registration, and its subscription ends.
-    expectResult(await peer.subscribe('extra_a', 100), { interval_ms: 100 }, 'subscribe extra_a')
+    // After checking idle frames, extra_b removes extra_a from inside its read callback.
+    expectResult(await peer.subscribe('extra_a', 60000), { interval_ms: 60000 }, 'subscribe extra_a')
     check(isDeepStrictEqual((await peer.sense('extra_a')).frame.params.value, { name: 'extra_a' }), 'extra_a was not pushed')
+    expectResult(await peer.subscribe('extra_b', 100), { interval_ms: 100 }, 'subscribe extra_b')
+    await peer.sense('extra_b')
     mark = peer.mark()
-    expectResult(await peer.act('remove_sensor', { name: 'extra_a' }), {}, 'act remove_sensor')
+    peer.say('Check subscribed frames.')
     const third = await peer.hello({ from: mark })
     check(!sensorsOf(third).includes('extra_a') && sensorsOf(third).includes('extra_b'), `the hello lists ${show(sensorsOf(third))}`)
     check((await peer.subscribe('extra_a', 100)).error?.data?.code === 'not_found', 'a removed sensor can still be subscribed to')
@@ -79,6 +81,20 @@ const steps = {
     const hello = await peer.hello({ from: mark, timeoutMs: 1500 })
     check(sensorsOf(hello).includes('late'), `the hello after the cogent returned lists ${show(sensorsOf(hello))}`)
     await link(value => value.ready, 'the link to be ready')
+  },
+  async oversized_event_and_split_batch() {
+    expectResult(await peer.subscribe('payloads', 0), { interval_ms: 0 }, 'subscribe payloads')
+    peer.say('Send sized events.')
+    await peer.until(() => peer.senses('payloads').some(push => push.frame.params.events.includes('tail')),
+      { what: 'the last event after the oversized one' })
+    const batches = peer.senses('payloads').map(push => push.frame.params)
+    check(batches.length >= 2, 'two 9 KiB events cannot fit in one frame')
+    check(isDeepStrictEqual(batches.flatMap(batch => batch.events), ['a'.repeat(9216), 'b'.repeat(9216), 'tail']),
+      'valid events were lost, reordered, or corrupted')
+    batches.forEach((batch, i) => {
+      check(batch.seq === i + 1, 'a failed encode consumed a sequence number')
+      check(batch.dropped === (i === 0 ? 1 : 0), 'the oversized event must be reported exactly once')
+    })
   },
   async send_while_starting() {
     peer.setPresent(false)

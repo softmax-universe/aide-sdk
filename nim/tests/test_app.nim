@@ -5,6 +5,7 @@
 
 import std/json
 import softmax_aide
+import windy
 
 type TestApp* = ref object
   link*: AideLink
@@ -113,9 +114,17 @@ proc startTestApp*(server: string, workspaceId = "ws_test",
     proc(args: JsonNode): JsonNode = link.cancel())
   app
 
+proc pumpTestLink*(link: AideLink) =
+  ## Polls Windy once for the headless test host, then processes AIDE events.
+  when defined(windows):
+    windy.pollEvents()
+  else:
+    windy.pollHttp()
+  link.processPending()
+
 proc pump*(app: TestApp): seq[AideEvent] =
   ## One frame of the app. Returns what happened, for a test to look at.
-  app.link.pump()
+  app.link.pumpTestLink()
   result = app.link.take()
   for event in result:
     # A question from the cogent is answered by the person's next message.

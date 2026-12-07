@@ -370,11 +370,12 @@ as a client of AIDE 1.0.0, and was rewritten for AIDE 2 in 0.2.0; nothing of the
 
 ## Native Nim client
 
-The `softmax_aide` package in [nim](nim/) is the AIDE 2 client for a program with a frame loop, such as a game:
-open a link, register what the app has, call `pump` every frame, and take what happened. Nothing blocks, nothing
-runs on another thread, and the app's procs are called only from inside `pump`. It is only the protocol. The
-network is [windy](https://github.com/treeform/windy)'s WebSocket and HTTP requests, which a Polyworld game
-already uses.
+The `softmax_aide` package in [nim](nim/) is the AIDE 2 client for programs with a frame loop. The host polls
+[Windy](https://github.com/treeform/windy) once per frame for all WebSocket and HTTP I/O, then calls
+`processPending()` on each link to handle messages, retries and subscriptions. A windowed host uses its usual
+`windy.pollEvents()`. A headless loop on macOS or Linux uses `windy.pollHttp()`. On Windows, WinHTTP delivers
+callbacks through `windy.pollEvents()`. The deprecated `link.pump()` forwards to `processPending()` and also
+requires the host poll.
 
 **0.2.0 is a breaking release.** It speaks AIDE 2 and has the same few calls as the TypeScript client. Nothing of
 0.1 remains: `call`, `reply`, `refuse`, sessions, tasks, approvals, clarifications, `surfaceEvent`,
@@ -382,7 +383,7 @@ already uses.
 
 ```nim
 import std/json
-import softmax_aide
+import windy, softmax_aide
 
 let link = openAide(
   AideApp(id: "example-game", name: "Example", version: "1.0", kind: "game"),
@@ -405,7 +406,8 @@ let position = link.sensor("board", "The position, pushed. One square's past, pu
 let moves = link.sensor("moves", "Each move as it is played.", subscribe = aideEvents(250))
 
 while running:
-  link.pump()
+  windy.pollEvents()
+  link.processPending()
   for event in link.take():
     case event.kind
     of AideMessageAdded: show(event.message) # seq, role ("user" or "cogent"), text, at, asks
@@ -432,9 +434,9 @@ What the app calls:
 | `link.send(text, context)`, `link.cancel()` | The person's message (returns its id); stop the cogent's work. |
 | `link.messages`, `link.chat`, `link.pending` | The thread's messages in order; thread, busy, activity and error; messages not taken yet. |
 | `link.connection`, `link.status` | `socket`, `present`, `ready`, `workspace`, `error`; and the same in words for the person. |
-| `link.pump()`, `link.take()`, `link.close()` | Every frame; what happened since the last call; the end. |
+| `link.processPending()`, `link.take()`, `link.close()` | Every frame; what happened since the last call; the end. |
 
-Everything else is the link's, inside `pump`: the credential frame and the binding; `hello` after each binding,
+The link handles the credential frame and the binding; `hello` after each binding,
 each time the cogent comes back, and when the registration changes while the cogent is there (several changes in
 one frame make one `hello`); answering `act`, `pull`, `subscribe` and `unsubscribe`, with `too_large` for an answer
 over the frame limit and one run for an `act` id sent twice; pushing a state sensor at most once per interval and

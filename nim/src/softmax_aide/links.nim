@@ -2,16 +2,13 @@
 ## root of this repository is the whole protocol: four verbs (chat, act,
 ## subscribe, pull) and a registration of the app's sensors and actuators.
 ##
-## An app opens a link, registers what it has, calls `pump` every frame and
-## takes what happened from `take`. Everything on the wire is this module's
-## work, and all of it happens inside `pump`: the credential, the binding,
-## `hello` and when it is sent again, subscriptions and their timing, the
-## answers to `act` and `pull`, the chat's history and the retries of a
-## message. Nothing blocks, and an app's procs are called only from `pump`.
+## The host polls Windy once per frame for WebSocket and HTTP I/O, then calls
+## each link's `processPending` and takes the resulting events with `take`.
+## Incoming messages, app actuators, subscriptions and retries are processed
+## on the host's thread.
 ##
-## The network is windy's: its WebSocket and HTTP requests, the ones a game
-## already uses. The socket offers the `aide.2` subprotocol and sends no
-## request header: it says who it is in its first frame.
+## The socket offers the `aide.2` subprotocol and sends the credential in its
+## first frame.
 
 import std/[algorithm, json, monotimes, options, sequtils, strutils, sysrand,
   tables, times]
@@ -169,7 +166,7 @@ type
     seq: int ## Of the last push; the first is 1.
     pushedAt, readAt: float
     # State: the JSON text last pushed, and whether it may have changed.
-    last: Option[string]
+    last: string ## Empty until the first push; every JSON encoding is nonempty.
     due: bool
     # Events: the JSON text of each one not pushed yet, and how many older
     # ones were let go.
@@ -200,6 +197,8 @@ type
     hello: Hello
     calls: Table[string, Call]
     subscriptions: Table[string, Subscription]
+    pendingSensors: seq[Subscription]
+    readingJson, senseFrame: string
     acts: OrderedTable[string, string]
     talk: AideChat
     said: seq[AideMessage]
@@ -833,38 +832,68 @@ proc named(params: JsonNode, key: string): string =
   ## What a request named, for the message of a refusal.
   if params{key} == nil: "null" else: $params{key}
 
+proc beginSense(link: AideLink, subscription: Subscription) =
+  ## Starts a frame in the link's reusable output buffer.
+  link.senseFrame.setLen(0)
+  link.senseFrame.add "{\"jsonrpc\":\"2.0\",\"method\":\"sense\",\"params\":{\"sensor\":"
+  escapeJson(subscription.sensor.name, link.senseFrame)
+  link.senseFrame.add ",\"seq\":"
+  link.senseFrame.addInt(subscription.seq + 1)
+
+proc encodeEvents(link: AideLink, subscription: Subscription, count: int): bool =
+  ## Encodes a batch that fits the relay limit without copying oversized events.
+  link.beginSense(subscription)
+  link.senseFrame.add ",\"events\":["
+  for index in 0 ..< count:
+    if index > 0:
+      link.senseFrame.add ','
+    if link.senseFrame.len + subscription.events[index].len > link.maxMessageBytes:
+      return false
+    link.senseFrame.add subscription.events[index]
+  link.senseFrame.add "],\"dropped\":"
+  link.senseFrame.addInt(subscription.dropped)
+  link.senseFrame.add "}}"
+  link.fits(link.senseFrame)
+
 proc push(link: AideLink, subscription: Subscription) =
   ## Pushes when the interval allows, and never twice within it.
   let
     sensor = subscription.sensor
     now = clock()
-    head = "{\"jsonrpc\":\"2.0\",\"method\":\"sense\",\"params\":{\"sensor\":" &
-      escapeJson(sensor.name) & ",\"seq\":" & $(subscription.seq + 1) & ","
   if sensor.subscribe.reports == ReportsState:
     if not subscription.due or now < max(subscription.pushedAt,
         subscription.readAt) + subscription.interval:
       return
     subscription.due = false
     subscription.readAt = now
-    var text: string
     try:
-      text = $sensor.subscribe.read()
+      let reading = sensor.subscribe.read()
+      # A read can call back into the SDK or remove this subscription.
+      if sensor.held != subscription:
+        return
+      link.readingJson.setLen(0)
+      link.readingJson.toUgly(reading)
     except CatchableError as error:
       link.fault("failed", "The sensor " & sensor.name &
         " could not be read: " & error.msg)
       return
     # The reading is compared as JSON text with the one last pushed: only a
     # different one goes.
-    if subscription.last == some(text):
+    if subscription.last == link.readingJson:
       return
-    let frame = head & "\"value\":" & text & "}}"
-    if not link.fits(frame):
+    link.beginSense(subscription)
+    link.senseFrame.add ",\"value\":"
+    if link.senseFrame.len + link.readingJson.len + 2 > link.maxMessageBytes:
+      if link.readingJson.len > link.maxMessageBytes:
+        link.readingJson = ""
       link.fault("too_large", "A reading of the sensor " & sensor.name &
         " does not fit in one frame.")
       return
-    link.transmit(frame)
+    link.senseFrame.add link.readingJson
+    link.senseFrame.add "}}"
+    link.transmit(link.senseFrame)
     inc subscription.seq
-    subscription.last = some(text)
+    swap(subscription.last, link.readingJson)
     subscription.pushedAt = now
     return
   if now < subscription.pushedAt + subscription.interval:
@@ -872,15 +901,8 @@ proc push(link: AideLink, subscription: Subscription) =
   while subscription.events.len > 0:
     # As many of the oldest as one frame holds; the rest wait for the next
     # interval.
-    var
-      count = subscription.events.len
-      frame = ""
-    while count > 0:
-      frame = head & "\"events\":[" &
-        subscription.events[0 ..< count].join(",") & "],\"dropped\":" &
-        $subscription.dropped & "}}"
-      if link.fits(frame):
-        break
+    var count = subscription.events.len
+    while count > 0 and not link.encodeEvents(subscription, count):
       count = count div 2
     if count == 0:
       subscription.events.delete(0)
@@ -888,7 +910,7 @@ proc push(link: AideLink, subscription: Subscription) =
       link.fault("too_large", "An event of the sensor " & sensor.name &
         " does not fit in one frame.")
       continue
-    link.transmit(frame)
+    link.transmit(link.senseFrame)
     subscription.events.delete(0 .. count - 1)
     subscription.dropped = 0
     inc subscription.seq
@@ -1027,7 +1049,7 @@ proc connect(link: AideLink) =
   socket.onOpen = proc() =
     if current:
       socket.send($(%*{"auth": {"token": token}}))
-  # What arrives is taken up by `pump`, so that an app's procs run there.
+  # Queue messages so the app's handlers run in `processPending`.
   socket.onMessage = proc(text: string, kind: WebSocketMessageKind) =
     if current and kind == Utf8Message:
       link.inbox.add text
@@ -1132,7 +1154,7 @@ proc openAide*(app: AideApp, coworld = AideCoworld(), guide = "",
     credential: AideCredential = nil, server = softmaxServer(),
     workspaceId = softmaxWorkspace(), recent = 200): AideLink =
   ## Starts a link between `app` and the cogent of the person `credential`
-  ## belongs to. Returns at once: `pump` does the work.
+  ## belongs to. The host polls Windy and calls `processPending` each frame.
   ##
   ## `guide` is prose for the cogent: what the app is, what the person does
   ## in it, how to use its sensors and actuators. `credential` is asked
@@ -1149,7 +1171,9 @@ proc openAide*(app: AideApp, coworld = AideCoworld(), guide = "",
   result = AideLink(app: app, coworld: coworld, guide: guide,
     server: server.strip(leading = false, chars = {'/'}),
     workspaceId: workspaceId, credential: credential, recent: recent,
-    delay: FirstRetry, note: "Connecting to your cogent...")
+    delay: FirstRetry, note: "Connecting to your cogent...",
+    pendingSensors: newSeqOfCap[Subscription](4),
+    readingJson: newStringOfCap(256), senseFrame: newStringOfCap(256))
   let server = result.server
   if credential == nil:
     result.credential = proc(): string = softmaxCredential(server)
@@ -1174,13 +1198,22 @@ proc close*(link: AideLink) =
   link.state = AideConnection(socket: AideClosed)
   link.note = "Closed."
 
-proc pump*(link: AideLink) =
-  ## Moves the link along. Call it every frame; it never waits.
+proc pushSubscriptions(link: AideLink) =
+  ## A sensor read can change the table or reenter this loop.
+  var pending = move link.pendingSensors
+  defer:
+    pending.setLen(0)
+    link.pendingSensors = move pending
+  for subscription in link.subscriptions.values:
+    pending.add subscription
+  for subscription in pending:
+    if subscription.sensor.held == subscription:
+      link.push(subscription)
+
+proc processPending*(link: AideLink) =
+  ## Processes queued messages and protocol timers after the host polls Windy.
   if link == nil or link.closed:
     return
-  when not defined(emscripten) and not defined(windows):
-    # A windowed program's pollEvents does this too; twice does no harm.
-    pollHttp()
   let attempt = link.attempt
   for text in move link.inbox:
     if link.attempt != attempt:
@@ -1206,11 +1239,7 @@ proc pump*(link: AideLink) =
     elif link.hello.retryAt > 0 and now >= link.hello.retryAt:
       link.sendHello()
     link.deliver()
-    # A sensor's read may change what is registered: not over the table.
-    for subscription in toSeq(link.subscriptions.values):
-      if link.subscriptions.getOrDefault(subscription.sensor.name) ==
-          subscription:
-        link.push(subscription)
+    link.pushSubscriptions()
   elif link.opening:
     if now - link.openingAt > OpeningTimeout:
       link.drop("Connecting to your cogent timed out.")
@@ -1220,3 +1249,8 @@ proc pump*(link: AideLink) =
   if shown != link.shown:
     link.shown = shown
     link.events.add AideEvent(kind: AideConnectionChanged)
+
+proc pump*(link: AideLink) {.deprecated:
+    "Poll Windy in the host loop and call processPending()".} =
+  ## Processes pending protocol work after the host polls Windy.
+  link.processPending()

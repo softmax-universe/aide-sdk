@@ -5,6 +5,9 @@
 import std/[asyncdispatch, asyncnet, json, monotimes, nativesockets, options,
   strutils, tables, times]
 import softmax_aide
+when defined(macosx) or defined(linux):
+  from windy import startHttpRequest, `onError=`, pollHttp
+from test_app import pumpTestLink
 
 const
   Token = "test-credential"
@@ -146,7 +149,7 @@ proc settle(link: AideLink, done: proc(): bool) =
   let deadline = getMonoTime() + initDuration(seconds = 10)
   while not done():
     doAssert getMonoTime() < deadline, "the link says: " & link.status
-    link.pump()
+    link.pumpTestLink()
     if hasPendingOperations():
       poll(1)
 
@@ -205,7 +208,7 @@ block aRefusedCredentialIsNotSentAgain:
   # one Softmax has not refused.
   let patience = getMonoTime() + initDuration(milliseconds = 1500)
   while getMonoTime() < patience:
-    link.pump()
+    link.pumpTestLink()
     if hasPendingOperations():
       poll(1)
   doAssert platform.calls == @[Lookup], "a refused credential is not retried"
@@ -217,7 +220,7 @@ block aRefusedCredentialIsNotSentAgain:
   let silent = startPlatform({Lookup: (200, record("ready"))})
   let unsigned = open(silent.server, token = "")
   for _ in 0 ..< 50:
-    unsigned.pump()
+    unsigned.pumpTestLink()
     if hasPendingOperations():
       poll(1)
   doAssert unsigned.connection.error.kind == "unauthorized" and
@@ -234,10 +237,29 @@ block aCredentialThatCouldNotBeAHeaderIsNotSent:
   let platform = startPlatform({Lookup: (200, record("ready"))})
   let link = open(platform.server, token = "x\r\nHost: elsewhere")
   for _ in 0 ..< 50:
-    link.pump()
+    link.pumpTestLink()
     if hasPendingOperations():
       poll(1)
   doAssert link.connection.error.kind == "unauthorized" and
     platform.seen.len == 0
+
+when defined(macosx) or defined(linux):
+  block onlyTheHostPollsWindy:
+    # An expired HTTP request has a callback ready on Windy's next poll.
+    let listener = newAsyncSocket()
+    listener.bindAddr(Port(0), "127.0.0.1")
+    listener.listen()
+    let
+      url = "http://127.0.0.1:" & $listener.getLocalAddr()[1].int
+      request = windy.startHttpRequest(url, deadline = 1.0)
+      link = open(url, token = "")
+    var called = false
+    request.onError = proc(message: string) = called = true
+    link.processPending()
+    doAssert not called, "processing one AIDE link polled the host's network"
+    windy.pollHttp()
+    doAssert called, "the host's poll must dispatch the expired request"
+    link.close()
+    listener.close()
 
 echo "PASS workspaces: saved credential, reading a workspace, the link's lookup, resume and refusals, a named workspace"
