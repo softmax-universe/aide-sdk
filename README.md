@@ -237,6 +237,110 @@ const aide = workspaces.connect(workspace.provisioning_id, location.origin, {
 `connect` is `connectAide` with the workspace's address, `…/v2/workspaces/<id>/aide/2/frontend` under `baseUrl`.
 It takes the same options; its optional `prepareUrl(url)` may replace that address.
 
+## Sign-in
+
+A desktop program signs its person in through the browser, the way `softmax login` does, and every client here
+offers it. This section is the whole of it for all four; a website uses [Website sign-in](#website-sign-in)
+instead.
+
+**One credential, shared.** Every client reads the credential from the same two places, in this order:
+
+1. `SOFTMAX_TOKEN` in the environment.
+2. The file the `softmax` command keeps: `credentials.yaml` in `~/.softmax` (or in `SOFTMAX_CONFIG_DIR`), where a
+   credential is filed under its API server, `https://softmax.com/api` unless `SOFTMAX_API_URL` names another.
+
+A sign-in saves there too. So signing in once, in any program built on any of these clients or with
+`softmax login`, signs in all of them, and signing out of one signs out all. The file is written whole, readable
+by its owner alone (`0600`, in a `0700` directory). A new credential for a server drops that server's cached
+player sessions, as the `softmax` command does.
+
+**The flow.** The client listens on a port of `127.0.0.1` and sends the browser to
+`<site>/cli-auth?callback=http://127.0.0.1:<port>/callback?state=<secret>&delivery=redirect`, where `<site>` is the
+server without its `/api`. Softmax signs the person in and redirects the browser to the callback with a one-time
+`code`. The client takes the first `GET /callback` that carries its `state`, a secret of 24 random bytes that no
+other page can know, and answers everything else 404, so nothing else on the machine can hand it a code. It
+exchanges the code at `POST <server>/observatory/credentials/auth-codes/exchange`, saves the credential, shows
+the browser a closing page and stops listening. It gives up after ten minutes. The credential is never sent
+anywhere but that server.
+
+**Written twice, not four times.** The flow is implemented in the Rust crate and in the package's Node entry, the
+two that can host it without a new dependency. Both also ship it as a program, `softmax-sign-in`, and the Nim and
+Qt clients run that program instead of writing the flow again:
+
+```text
+softmax-sign-in [--no-browser] [--sign-out]
+```
+
+It opens the browser, prints the sign-in page's address as its first line, saves the credential and exits 0; on
+failure it says why and exits 1. `--no-browser` leaves opening the page to the caller, and `--sign-out` removes
+the saved credential. `SOFTMAX_API_URL` names the server. Get it either way: `npm install @softmax-universe/aide`
+puts the Node one in `node_modules/.bin` (it needs Node 24 where it runs), and
+`cargo build --release --bin softmax-sign-in` in [rust](rust/) builds a self-contained one to ship beside an
+application. The two behave the same and each client's tests pass with either.
+
+**Node** (`@softmax-universe/aide/node`, not part of the platform-neutral entry):
+
+```ts
+import { connectAide } from '@softmax-universe/aide'
+import { SoftmaxAccount } from '@softmax-universe/aide/node'
+
+const account = new SoftmaxAccount({ app: 'Example' }) // server: softmaxServer() unless given
+if (!account.token()) await account.signIn((url) => shell.openExternal(url)) // left out: the system's browser
+const { url } = await account.relayUrl(signal) // finds the workspace, and wakes it when it is stopped
+const aide = connectAide({ prepareUrl: () => url, credential: () => account.token() ?? '', app: { id: 'example' }, signal })
+account.forget() // signs out
+```
+
+`account.fetch` is a `fetch` that carries the credential to `account.api` and refuses any other address, and
+`account.workspaces` is an `AideWorkspaceClient` over it. The same pieces are exported on their own: `signIn(options)`,
+`softmaxCredential()`, `saveCredential(token)`, `forgetCredential()`, `softmaxServer()` and `credentialsFile()`.
+
+**Rust** (the default `native-auth` feature):
+
+```rust
+let endpoints = softmax_aide::Endpoints::default();
+let token = match softmax_aide::credentials::load(&endpoints) {
+    Some(token) => token,
+    None => softmax_aide::sign_in::sign_in(&http, &endpoints, open_browser).await?, // saves it too
+};
+// softmax_aide::credentials::forget(&endpoints)? signs out.
+```
+
+`sign_in::browser_sign_in` is the flow without the saving. `Endpoints::default()` reads `SOFTMAX_API_URL` like
+the other clients; `SOFTMAX_SITE` and `SOFTMAX_API` still set either part.
+
+**Nim.** `startSignIn()` runs the program and returns at once; `poll` it from the frame loop. The link asks for
+the credential again by itself, so a sign-in that ends needs no telling to it.
+
+```nim
+var signIn: SignIn
+if link.connection.error.kind == "unauthorized" and signIn == nil:
+  signIn = startSignIn()
+if signIn != nil and signIn.poll() != SigningIn:
+  if signIn.state == SignInFailed: echo signIn.error
+  signIn = nil
+# signIn.url is the page, once known, in case the browser did not open; signIn.cancel() gives up.
+```
+
+**Qt.** `SignIn` runs the program on the event loop.
+
+```cpp
+#include "softmax_aide/SignIn.h"
+
+auto* signIn = new softmax::aide::SignIn(this);
+connect(signIn, &softmax::aide::SignIn::urlReady, this, [](const QUrl& url) { /* in case the browser did not open */ });
+connect(signIn, &softmax::aide::SignIn::finished, this, [](bool signedIn, const QString& error) { /* … */ });
+signIn->start(); // signIn->cancel() gives up
+```
+
+Both find the program in `SOFTMAX_SIGN_IN`, else beside the application, else on the `PATH`, and report a failed
+sign-in when there is none. A Nim or Qt application that is distributed ships the program beside itself.
+
+**Tests.** [`tests/system/softmax-stand-in.mjs`](tests/system/softmax-stand-in.mjs) is a stand-in Softmax on a
+loopback port: the sign-in page, which approves at once and redirects to the callback, the code exchange, and the
+account's workspace. The Node, Nim and Qt sign-in tests run against it, with a scratch `SOFTMAX_CONFIG_DIR`; the
+Rust tests use their own scripted platform. None of them touches softmax.com or the real credentials file.
+
 ## Website sign-in
 
 An external website can mount the Node server entry's fetch handler at `/softmax-cogent`. Send the browser to
@@ -266,16 +370,16 @@ its socket needs. It is reworked when the websites that use it move to AIDE 2.
 
 The `softmax-aide` crate in [rust](rust/) is the AIDE 2 client for a native program on Tokio. It gives an app the
 same few calls as the TypeScript client, in Rust: connect, register actuators and sensors, and chat. The frames,
-`hello`, subscriptions, retries and reconnection are the crate's. Its default `native-auth` feature adds browser
-sign-in through a state-bound loopback callback, account lookup, and workspace provisioning and resume; an app
-that has a credential and a workspace id can disable the default features.
+`hello`, subscriptions, retries and reconnection are the crate's. Its default `native-auth` feature adds the
+browser [sign-in](#sign-in), account lookup, and workspace provisioning and resume; an app that has a credential
+and a workspace id can disable the default features.
 
 ```rust
 use softmax_aide::aide::{self, Actuator, AideError, App, ChatEvent, Options, Sensor};
 
 let endpoints = softmax_aide::Endpoints::default();
 let http = reqwest::Client::new();
-let token = softmax_aide::sign_in::browser_sign_in(&http, &endpoints, open_browser).await?;
+let token = softmax_aide::sign_in::sign_in(&http, &endpoints, open_browser).await?;
 let workspace = softmax_aide::workspace::ensure_running(&http, &endpoints, &token).await?;
 
 let options = Options {
@@ -458,11 +562,12 @@ Differences from the TypeScript client, all because a frame loop has no promises
 kept for a `retry`; there is no outbox across runs of the program; and `recent` (200 unless set) is how many of a
 thread's newest messages the link reads when it first joins it, where the TypeScript client reads them all.
 
-**The credential.** There is no sign-in. `credential` is a proc asked before every connection; left out, it is
-`softmaxCredential()`: `SOFTMAX_TOKEN`, or what `softmax login` saved for the server in `SOFTMAX_API_URL`. The link
+**The credential.** `credential` is a proc asked before every connection; left out, it is `softmaxCredential()`:
+`SOFTMAX_TOKEN`, or what a [sign-in](#sign-in) saved for the server in `SOFTMAX_API_URL`, whether that was
+`startSignIn()` here, another client or `softmax login`. The link
 sends it as the socket's first frame, `{"auth":{"token":"..."}}`, and nothing else until the relay binds; no header
 and no URL carries it. Without a credential, or with one Softmax refused, `connection.error` is `unauthorized` and
-the link asks again later, so a `softmax login` run meanwhile is picked up. The link looks up the account's
+the link asks again later, so a sign-in finished meanwhile is picked up. The link looks up the account's
 workspace, resumes it when it is stopped, and looks it up again after a loss. It does not create a workspace for
 an account without one. The socket opens on the same server as the lookup, under `/observatory`.
 
@@ -547,13 +652,14 @@ subscriptions with their intervals, deduplication, event buffers and `seq`, the 
 `hello` and after a skipped message, retries under the same id, and a new connection, with backoff, after every
 loss. `AideConnection::status` says where the link is in words for the person.
 
-It does no sign-in. The credential is `SOFTMAX_TOKEN`, or the one `softmax login` saved for the server in
-`SOFTMAX_API_URL` (softmax.com unless set); `AideOptions::credential` supplies another. The client looks up the
+The credential is `SOFTMAX_TOKEN`, or the one a [sign-in](#sign-in) saved for the server in `SOFTMAX_API_URL`
+(softmax.com unless set), whether that was `SignIn` here, another client or `softmax login`;
+`AideOptions::credential` supplies another. The client looks up the
 account's workspace on that server before each connection and wakes it when it is stopped. It does not create a
 workspace for an account without one.
 
 It differs from the TypeScript client in three places. A refused credential is asked for again and tried again
-with the same backoff as a lost connection, since `softmax login` in a terminal is how a desktop program gets a
+with the same backoff as a lost connection, since a sign-in outside the `Aide` is how a desktop program gets a
 new one. Messages that were not delivered are not kept across runs of the program. And there is no
 `createWebSocket`: the socket is Qt's.
 
@@ -577,8 +683,8 @@ AIDE_RELAY_URL=http://127.0.0.1:8787 AIDE_WORKSPACE_ID=ws_local SOFTMAX_TOKEN=an
 
 ### Build and test
 
-With Qt 6 and its WebSockets module, CMake, Node 24 and `npm ci` at the root of this repository (the test peer
-needs `ws`):
+With Qt 6 and its WebSockets module, CMake, Node 24, and `npm ci` and `npm run build` at the root of this
+repository (the test peer needs `ws`, and the sign-in test runs the package's `softmax-sign-in`):
 
 ```sh
 cmake -S qt -B qt/build -G Ninja
@@ -596,7 +702,9 @@ registration that changes, which subscriptions it keeps, events nobody watches, 
 actuator throws, a message or a reading too large for a frame, a workspace that is `paused` or `gone`, retry and
 discard, and `close`. `qt/tests/test_workspaces.cpp` checks the workspace lookup and wake against a scripted
 platform API in the same process, and what the client makes of a refused credential, an account without a
-workspace and options or names it cannot use.
+workspace and options or names it cannot use. `qt/tests/test_sign_in.cpp` runs `softmax-sign-in` against the
+stand-in Softmax described under [Sign-in](#sign-in); `SOFTMAX_SIGN_IN` names another build of the program to
+test with.
 
 ## Runtimes
 
@@ -639,7 +747,8 @@ workspace, a lost answer and its retry, history after a dropped connection and a
 question and its answer, cancel, subscriptions with their intervals, deduplication, batching and overflow, pulls,
 every error kind, an unknown method, an over-size answer), then the outbox across two runs of the app, local
 `too_large`, `paused` and `gone`, retry and discard, and registration changes. It then checks the website sign-in
-helper and the workspace client against a scripted platform API. None of this needs the network beyond the npm
+helper and the workspace client against a scripted platform API, and the Node entry's [sign-in](#sign-in), shared
+credential, account and `softmax-sign-in` against the stand-in Softmax. None of this needs the network beyond the npm
 registry for the install step. The peer is a protocol fixture, not a workspace: these tests do not establish
 hosted authentication or model work.
 
@@ -657,16 +766,22 @@ cargo fmt --check
 `rust/tests/cogent_peer.rs` starts the test peer with Node, runs the conventional test app written with the Rust
 client through the peer's whole default script, and then checks against an unscripted peer what the script does
 not reach (two apps on one thread, `Options::history`, a registration change, a missing credential, closing).
-`rust/tests/native_auth.rs` checks sign-in and the workspace lifecycle against a scripted platform API.
+`rust/tests/native_auth.rs` checks sign-in, the `softmax-sign-in` binary and the workspace lifecycle against a
+scripted platform API.
 
-The Nim client, with Nim 2.2, the same `npm ci`, and a windy checkout beside this repository:
+The Nim client, with Nim 2.2, the same `npm ci` and an `npm run build`, and a windy checkout (its master) beside
+this repository:
 
 ```sh
 cd nim
 nim r --path:src --path:../../windy/src tests/test_workspaces.nim
 nim r --path:src --path:../../windy/src tests/test_cogent_peer.nim
 nim r --path:src --path:../../windy/src tests/test_link_scenarios.nim
+nim r --path:src --path:../../windy/src tests/test_sign_in.nim
 ```
+
+`test_sign_in.nim` runs the package's `softmax-sign-in` against the stand-in Softmax; `SOFTMAX_SIGN_IN` names
+another build of the program to test with.
 
 The Nim client is ported: these start `tests/system/cogent-peer.mjs`. `test_cogent_peer.nim` runs the peer's
 default script against the test app written in Nim (`nim/tests/test_app.nim`), and `test_link_scenarios.nim`
