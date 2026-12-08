@@ -19,10 +19,12 @@ find_package(${_qt} REQUIRED COMPONENTS Core Network WebSockets)
 
 add_library(softmax_aide STATIC
 	include/softmax_aide/Aide.h
+	include/softmax_aide/SignIn.h
 	include/softmax_aide/Workspaces.h
 	src/Aide.cpp
 	src/AideChat.cpp
 	src/Aide_p.h
+	src/SignIn.cpp
 	src/Workspaces.cpp
 )
 set_target_properties(softmax_aide PROPERTIES AUTOMOC ON POSITION_INDEPENDENT_CODE ON)
@@ -33,7 +35,7 @@ target_link_libraries(softmax_aide PUBLIC ${_qt}::Core ${_qt}::Network ${_qt}::W
 # The tests build only when this is the top project, not inside a host.
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
 	enable_testing()
-	foreach(test test_workspaces test_cogent_peer test_client)
+	foreach(test test_workspaces test_cogent_peer test_client test_sign_in)
 		add_executable(${test} tests/${test}.cpp)
 		target_link_libraries(${test} PRIVATE softmax_aide)
 		target_compile_definitions(${test} PRIVATE SDK_ROOT="${CMAKE_CURRENT_SOURCE_DIR}/..")

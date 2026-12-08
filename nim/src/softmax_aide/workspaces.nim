@@ -1,6 +1,7 @@
-## Whose credential to use and which workspace it opens. There is no sign-in
-## here: the credential is the one the `softmax login` command saved. Nothing
-## here touches the network: the link makes the requests these describe.
+## Whose credential to use and which workspace it opens. The credential is
+## the one a sign-in saved: `softmax_aide/sign_in`, another Softmax client or
+## the `softmax login` command. Nothing here touches the network: the link
+## makes the requests these describe.
 
 import std/[json, options, os, strutils]
 
@@ -47,13 +48,19 @@ proc softmaxWorkspace*(): string =
   ## relay, which has no account to look a workspace up for.
   getEnv("SOFTMAX_WORKSPACE_ID")
 
+proc credentialsFile*(): string =
+  ## The file every Softmax client and the `softmax` command keep credentials
+  ## in: `credentials.yaml` in `SOFTMAX_CONFIG_DIR`, or in `~/.softmax`.
+  getEnv("SOFTMAX_CONFIG_DIR", getHomeDir() / ".softmax") / "credentials.yaml"
+
 proc softmaxCredential*(server = softmaxServer()): string =
   ## The credential to act as the player: `SOFTMAX_TOKEN` when set, else the
-  ## one `softmax login` saved for `server`. "" when there is neither.
+  ## one saved for `server` by a sign-in in any Softmax client or by
+  ## `softmax login`. "" when there is neither.
   result = getEnv("SOFTMAX_TOKEN")
   if result.len > 0:
     return
-  let path = getHomeDir() / ".softmax" / "credentials.yaml"
+  let path = credentialsFile()
   if fileExists(path):
     try:
       result = savedCredential(readFile(path), server)

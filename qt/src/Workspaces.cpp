@@ -60,11 +60,18 @@ QString savedCredential(const QString& credentials, const QString& server)
 	return {};
 }
 
+QString credentialsFile()
+{
+	const QString configured = qEnvironmentVariable("SOFTMAX_CONFIG_DIR");
+	const QDir directory(configured.isEmpty() ? QDir::home().filePath(QStringLiteral(".softmax")) : configured);
+	return directory.filePath(QStringLiteral("credentials.yaml"));
+}
+
 QString softmaxCredential(const QString& server)
 {
 	const QString fromEnvironment = qEnvironmentVariable("SOFTMAX_TOKEN");
 	if (!fromEnvironment.isEmpty()) { return fromEnvironment; }
-	QFile file(QDir::home().filePath(QStringLiteral(".softmax/credentials.yaml")));
+	QFile file(credentialsFile());
 	if (!file.open(QIODevice::ReadOnly)) { return {}; }
 	return savedCredential(QString::fromUtf8(file.readAll()), server);
 }

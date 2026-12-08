@@ -1,7 +1,7 @@
-// Whose credential to use and which workspace it opens. There is no sign-in
-// here: the credential is the one the `softmax login` command saved. Nothing
-// here touches the network: `Aide` makes the requests these describe. They
-// are HTTP requests to the Softmax API, not AIDE.
+// Whose credential to use and which workspace it opens. The credential is the
+// one a sign-in saved: `SignIn.h` here, another Softmax client or the
+// `softmax login` command. Nothing here touches the network: `Aide` makes the
+// requests these describe. They are HTTP requests to the Softmax API, not AIDE.
 
 #pragma once
 
@@ -45,8 +45,13 @@ QString softmaxServer();
 // credentials file, or an empty string when it holds none.
 QString savedCredential(const QString& credentials, const QString& server);
 
+// The file every Softmax client and the `softmax` command keep credentials
+// in: `credentials.yaml` in SOFTMAX_CONFIG_DIR, or in `~/.softmax`.
+QString credentialsFile();
+
 // The credential to act as the player: SOFTMAX_TOKEN when set, else the one
-// `softmax login` saved for `server`. Empty when there is neither.
+// saved for `server` by a sign-in in any Softmax client (`SignIn.h` here) or
+// by `softmax login`. Empty when there is neither.
 QString softmaxCredential(const QString& server = softmaxServer());
 
 // Ids go into request paths. False for one that would change the path.
