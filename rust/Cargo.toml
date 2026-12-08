@@ -10,6 +10,11 @@ publish = false
 default = ["native-auth"]
 native-auth = ["dep:base64", "dep:getrandom", "dep:reqwest", "dep:serde"]
 
+# The browser sign-in as a program, for a Nim or Qt program to run.
+[[bin]]
+name = "softmax-sign-in"
+required-features = ["native-auth"]
+
 [dependencies]
 base64 = { version = "0.23", optional = true }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }

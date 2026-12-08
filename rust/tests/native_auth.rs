@@ -547,3 +547,63 @@ async fn a_spent_code_fails_the_sign_in_and_tells_the_browser() {
     }
     assert!(page.contains("Sign-in failed"), "{page}");
 }
+
+#[test]
+fn a_credential_is_filed_under_the_server_the_softmax_command_names() {
+    let endpoints = Endpoints::for_server("https://softmax.example/api/");
+    assert_eq!(endpoints.site, "https://softmax.example");
+    assert_eq!(endpoints.api, "https://softmax.example/api/observatory");
+    assert_eq!(endpoints.server(), "https://softmax.example/api");
+}
+
+/// `softmax-sign-in`, as a Nim or Qt program runs it: the sign-in page on its
+/// first line, the credential in the shared file, and exit 0.
+#[tokio::test]
+async fn the_sign_in_program_saves_the_credential_every_client_reads() {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+
+    let platform = Platform::start(&[(
+        "POST /credentials/auth-codes/exchange",
+        200,
+        json!({ "token": "the-credential" }),
+    )])
+    .await;
+    let server = format!("http://127.0.0.1:{}/api", platform.port);
+    let dir = std::env::temp_dir().join(format!("softmax-sign-in-{}", std::process::id()));
+    let program = |arg: &str| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_softmax-sign-in"));
+        command
+            .arg(arg)
+            .env("SOFTMAX_API_URL", &server)
+            .env("SOFTMAX_CONFIG_DIR", &dir)
+            .env_remove("SOFTMAX_SITE")
+            .env_remove("SOFTMAX_API")
+            .env_remove("SOFTMAX_TOKEN")
+            .stdout(Stdio::piped());
+        command
+    };
+    let mut child = program("--no-browser").spawn().unwrap();
+    let mut said = BufReader::new(child.stdout.take().unwrap()).lines();
+    let callback = callback_of(&said.next().unwrap().unwrap(), &platform);
+    let page = reqwest::get(format!("{callback}&code=one-time"))
+        .await
+        .unwrap();
+    assert!(page.text().await.unwrap().contains("Signed in to Softmax"));
+    assert_eq!(said.next().unwrap().unwrap(), "Signed in to Softmax.");
+    assert!(child.wait().unwrap().success());
+
+    let file = dir.join("credentials.yaml");
+    let saved = softmax_aide::credentials::read(&file, &server);
+    assert_eq!(saved.as_deref(), Some("the-credential"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    assert!(program("--sign-out").status().unwrap().success());
+    assert_eq!(softmax_aide::credentials::read(&file, &server), None);
+    assert_eq!(program("--elsewhere").status().unwrap().code(), Some(2));
+    std::fs::remove_dir_all(dir).unwrap();
+}

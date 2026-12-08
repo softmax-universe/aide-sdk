@@ -10,14 +10,27 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-use crate::{Endpoints, Error};
+use crate::{Endpoints, Error, credentials};
 
 const TIMEOUT: Duration = Duration::from_secs(600);
 /// How long a connection gets to send its request.
 const REQUEST_WAIT: Duration = Duration::from_secs(2);
 
-/// Signs in through the browser and returns the credential. `on_url` gets
-/// the sign-in page to open.
+/// Signs in through the browser, saves the credential for every Softmax
+/// client on this machine ([`credentials`]), and returns it. `on_url` gets the
+/// sign-in page to open.
+pub async fn sign_in(
+    http: &reqwest::Client,
+    endpoints: &Endpoints,
+    on_url: impl FnOnce(&str),
+) -> Result<String, Error> {
+    let token = browser_sign_in(http, endpoints, on_url).await?;
+    credentials::save(endpoints, &token)?;
+    Ok(token)
+}
+
+/// Signs in through the browser and returns the credential without saving
+/// it. `on_url` gets the sign-in page to open.
 pub async fn browser_sign_in(
     http: &reqwest::Client,
     endpoints: &Endpoints,

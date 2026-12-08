@@ -2,14 +2,16 @@
 //! the workspace lifecycle beside it.
 
 pub mod aide;
+pub mod credentials;
 #[cfg(feature = "native-auth")]
 pub mod sign_in;
 #[cfg(feature = "native-auth")]
 pub mod workspace;
 
-/// Where Softmax lives. Both can be pointed elsewhere for a local stack with
-/// `SOFTMAX_SITE` and `SOFTMAX_API`, or by building one. [`aide::connect`]
-/// uses only `api`: the socket is opened under it.
+/// Where Softmax lives. `Endpoints::default()` is softmax.com, or the server
+/// `SOFTMAX_API_URL` names, as for the `softmax` command. `SOFTMAX_SITE` and
+/// `SOFTMAX_API` set either part for a local stack, as does building one.
+/// [`aide::connect`] uses only `api`: the socket is opened under it.
 #[derive(Clone, Debug)]
 pub struct Endpoints {
     /// The website, which hosts the sign-in page.
@@ -20,14 +22,41 @@ pub struct Endpoints {
 
 impl Default for Endpoints {
     fn default() -> Self {
-        let site = std::env::var("SOFTMAX_SITE").unwrap_or_else(|_| "https://softmax.com".into());
-        let api = std::env::var("SOFTMAX_API")
-            .unwrap_or_else(|_| format!("{}/api/observatory", site.trim_end_matches('/')));
-        Self { site, api }
+        let site = std::env::var("SOFTMAX_SITE").ok();
+        let server = match &site {
+            Some(site) => format!("{}/api", site.trim_end_matches('/')),
+            None => std::env::var("SOFTMAX_API_URL")
+                .unwrap_or_else(|_| "https://softmax.com/api".into()),
+        };
+        let mut endpoints = Self::for_server(&server);
+        if let Some(site) = site {
+            endpoints.site = site;
+        }
+        if let Ok(api) = std::env::var("SOFTMAX_API") {
+            endpoints.api = api;
+        }
+        endpoints
     }
 }
 
 impl Endpoints {
+    /// The endpoints of an API server as `softmax login --server` names it,
+    /// such as `https://softmax.com/api`.
+    pub fn for_server(server: &str) -> Self {
+        let server = server.trim_end_matches('/');
+        Self {
+            site: server.strip_suffix("/api").unwrap_or(server).to_owned(),
+            api: format!("{server}/observatory"),
+        }
+    }
+
+    /// The API server these endpoints belong to, which is what a saved
+    /// credential is filed under: `https://softmax.com/api`.
+    pub fn server(&self) -> String {
+        let api = self.api.trim_end_matches('/');
+        api.strip_suffix("/observatory").unwrap_or(api).to_owned()
+    }
+
     fn route(&self, path: &str) -> String {
         format!("{}{path}", self.api.trim_end_matches('/'))
     }
