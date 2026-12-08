@@ -41,6 +41,9 @@ const RECONNECT_LAST: Duration = Duration::from_secs(30);
 /// A socket can die without a close ever arriving. Pinging finds that out.
 const PING_EVERY: Duration = Duration::from_secs(20);
 const DEAD_AFTER: Duration = Duration::from_secs(60);
+/// The methods this side receives that are notifications.
+const NOTIFICATIONS: [&str; 3] = ["chat.message", "chat.state", "aide.presence"];
+
 /// How long a closing socket waits for the relay to close it too.
 const CLOSE_WAIT: Duration = Duration::from_secs(1);
 /// The kinds a closure may refuse with. Anything else is `failed`.
@@ -689,10 +692,14 @@ impl<'a> Bound<'a> {
             _ => Map::new(),
         };
         match (method, id) {
+            // Every frame has an id, so the method alone says which are
+            // notifications; every other method is a request.
+            (Some(method), _) if NOTIFICATIONS.contains(&method.as_str()) => {
+                self.notified(&method, &Value::Object(params));
+            }
             (Some(method), Some(id)) if id.is_string() || id.is_number() => {
                 self.requested(id, &method, params);
             }
-            (Some(method), _) => self.notified(&method, &Value::Object(params)),
             (None, Some(Value::String(id))) => {
                 let reply = match frame.get("error") {
                     Some(error) => Err(AideError::from_answer(error)),
@@ -1165,7 +1172,8 @@ impl<'a> Bound<'a> {
         };
         let limit = self.max_message_bytes;
         let head = format!(
-            r#"{{"jsonrpc":"2.0","method":"sense","params":{{"sensor":{},"seq":{},"#,
+            r#"{{"jsonrpc":"2.0","id":"{}","method":"sense","params":{{"sensor":{},"seq":{},"#,
+            uuid::Uuid::new_v4(),
             Value::from(name),
             held.seq + 1
         );

@@ -835,7 +835,9 @@ proc named(params: JsonNode, key: string): string =
 proc beginSense(link: AideLink, subscription: Subscription) =
   ## Starts a frame in the link's reusable output buffer.
   link.senseFrame.setLen(0)
-  link.senseFrame.add "{\"jsonrpc\":\"2.0\",\"method\":\"sense\",\"params\":{\"sensor\":"
+  link.senseFrame.add "{\"jsonrpc\":\"2.0\",\"id\":\""
+  link.senseFrame.add newId()
+  link.senseFrame.add "\",\"method\":\"sense\",\"params\":{\"sensor\":"
   escapeJson(subscription.sensor.name, link.senseFrame)
   link.senseFrame.add ",\"seq\":"
   link.senseFrame.addInt(subscription.seq + 1)
@@ -1022,10 +1024,12 @@ proc receive(link: AideLink, text: string) =
   if params == nil or params.kind != JObject:
     params = newJObject()
   if name != nil and name.kind == JString:
-    if id != nil and id.kind in {JString, JInt, JFloat}:
-      link.requested(id, name.getStr, params)
-    else:
+    # Every frame has an id, so the method alone says which are
+    # notifications; every other method is a request.
+    if name.getStr in ["chat.message", "chat.state", "aide.presence"]:
       link.notified(name.getStr, params)
+    elif id != nil and id.kind in {JString, JInt, JFloat}:
+      link.requested(id, name.getStr, params)
   elif id != nil and id.kind == JString:
     link.answered(id.getStr, frame)
 

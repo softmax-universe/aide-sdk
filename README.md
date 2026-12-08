@@ -10,6 +10,10 @@ spoke AIDE 1.0.0, a contract of about forty operations that no longer exists; no
 (`AideLink`, `link.call`, `RelayError`, sessions, tasks, goals, policies, the message schema). An app written for
 0.4 is rewritten against the few calls below.
 
+**0.6.0 changes the wire, not the calls.** Every frame now carries an `id`, notifications included, and a frame's
+method alone says whether it is a request or a notification. An app changes nothing but its pin. A 0.5 client
+does not show the messages of a cogent that speaks this way, so an app moves to 0.6 when its cogent does.
+
 ## The four verbs
 
 | Verb | Direction | What the app does |

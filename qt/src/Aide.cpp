@@ -472,8 +472,11 @@ void Aide::Private::received(const QString& text)
 	const QJsonObject params = frame.value(QLatin1String("params")).toObject();
 	if (method.isString())
 	{
-		if (id.isString() || id.isDouble()) { requested(id, method.toString(), params); }
-		else { notified(method.toString(), params); }
+		// Every frame has an id, so the method alone says which are notifications; every other is a request.
+		const QString name = method.toString();
+		if (name == QLatin1String("chat.message") || name == QLatin1String("chat.state")
+			|| name == QLatin1String("aide.presence")) { notified(name, params); }
+		else if (id.isString() || id.isDouble()) { requested(id, name, params); }
 	}
 	else if (id.isString())
 	{
@@ -859,7 +862,8 @@ void Aide::Private::push(const std::shared_ptr<Subscription>& held)
 	const QString name = held->sensor->name;
 	const auto live = [this, &held, &name] { return m_bound && m_subscriptions.value(name) == held; };
 	if (!live()) { return; }
-	const QByteArray head = "{\"jsonrpc\":\"2.0\",\"method\":\"sense\",\"params\":{\"sensor\":" + jsonText(name)
+	const QByteArray head = "{\"jsonrpc\":\"2.0\",\"id\":\"" + newId().toUtf8()
+		+ "\",\"method\":\"sense\",\"params\":{\"sensor\":" + jsonText(name)
 		+ ",\"seq\":" + QByteArray::number(held->seq + 1) + ",";
 	if (part.reports == AideSubscribe::State)
 	{

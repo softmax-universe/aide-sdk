@@ -111,7 +111,8 @@ export async function startCogentPeer(options = {}) {
   const everyone = frame => {
     for (const connection of connections) if (connection.bound && connection.closeCode === null) sendTo(connection, frame)
   }
-  const notifyAll = (method, params) => everyone({ jsonrpc: '2.0', method, params })
+  /** Every frame has an id, a notification's included; the method alone says which it is. */
+  const notifyAll = (method, params) => everyone({ jsonrpc: '2.0', id: crypto.randomUUID(), method, params })
 
   function record(connection, frame) {
     const entry = { connection: connection.index, at: now(), frame }
@@ -211,7 +212,7 @@ export async function startCogentPeer(options = {}) {
         return closeWith(connection, 1008, 'Credential refused')
       connection.bound = true
       socket.send(JSON.stringify({ binding: { frontend_id: crypto.randomUUID(), version: '2', max_message_bytes: maxMessageBytes } }))
-      sendTo(connection, { jsonrpc: '2.0', method: 'aide.presence', params: { present } })
+      sendTo(connection, { jsonrpc: '2.0', id: crypto.randomUUID(), method: 'aide.presence', params: { present } })
       const waiting = bindings.find(binding => !binding.connection)
       if (waiting) waiting.resolve((waiting.connection = connection))
       else bindings.push({ connection })
@@ -236,15 +237,16 @@ export async function startCogentPeer(options = {}) {
           else entry.unasked = true
           return
         }
-        if ('id' in frame) {
-          // The relay refuses a request while no cogent is connected, and here also when told to.
-          const refusal = take(refusals, frame.method) ?? (present ? undefined : { kind: absentAs, retryAfterMs: 2000 })
-          if (refusal) {
-            entry.refused = refusal.kind
-            const data = { code: refusal.kind, ...(refusal.kind === 'starting' && { retry_after_ms: refusal.retryAfterMs }) }
-            sendTo(connection, { jsonrpc: '2.0', id: frame.id, error: { code: -32000, message: `The workspace is ${refusal.kind}.`, data } })
-          } else cogent(connection, frame, entry)
-        } else if (!present) entry.dropped = true
+        // The relay refuses any frame while no cogent is connected, and here also when told to. It goes by the
+        // frame's id alone; a frame with none cannot be refused, and is dropped.
+        const refusal = take(refusals, frame.method) ?? (present ? undefined : { kind: absentAs, retryAfterMs: 2000 })
+        if (refusal && 'id' in frame) {
+          entry.refused = refusal.kind
+          const data = { code: refusal.kind, ...(refusal.kind === 'starting' && { retry_after_ms: refusal.retryAfterMs }) }
+          sendTo(connection, { jsonrpc: '2.0', id: frame.id, error: { code: -32000, message: `The workspace is ${refusal.kind}.`, data } })
+        } else if (refusal) entry.dropped = true
+        // The cogent goes by the method: `sense` is the one notification an app sends, and gets no answer.
+        else if (frame.method !== 'sense') cogent(connection, frame, entry)
         offer(entry)
       })
       connection.request = (method, params, id, timeout) => {
@@ -330,11 +332,11 @@ export async function startCogentPeer(options = {}) {
     pull: (sensor, args, wait) => request('pull', { sensor, ...(args !== undefined && { args }) }, wait),
     subscribe: (sensor, intervalMs, wait) => request('subscribe', { sensor, ...(intervalMs !== undefined && { interval_ms: intervalMs }) }, wait),
     unsubscribe: (sensor, wait) => request('unsubscribe', { sensor }, wait),
-    /** A notification to the bound app. */
+    /** A frame to the bound app that the peer expects no answer to. */
     notify(method, params = {}) {
       const connection = current()
       if (!connection) throw new Error('No app is bound.')
-      sendTo(connection, { jsonrpc: '2.0', method, params })
+      sendTo(connection, { jsonrpc: '2.0', id: crypto.randomUUID(), method, params })
     },
     /** Every `sense` an app pushed for `sensor`, oldest first. */
     senses: sensor => received.filter(({ frame }) => frame.method === 'sense' && frame.params?.sensor === sensor),
@@ -349,7 +351,7 @@ export async function startCogentPeer(options = {}) {
       thread.busy = busy
       notifyAll('chat.state', { thread: thread.id, busy, ...(activity !== undefined && { activity }), ...(error !== undefined && { error }) })
     },
-    /** The cogent leaves or arrives. While it is away the relay refuses requests as `as` and drops notifications. */
+    /** The cogent leaves or arrives. While it is away the relay refuses every frame as `as`. */
     setPresent(value, { as = 'starting' } = {}) {
       absentAs = as
       if (present === value) return
@@ -366,7 +368,7 @@ export async function startCogentPeer(options = {}) {
       if (!connection) throw new Error('No app is bound.')
       closeWith(connection, code)
     },
-    /** The relay refuses the app's next request (of `method`, when given), though the cogent is there. */
+    /** The relay refuses the app's next frame (of `method`, when given), though the cogent is there. */
     refuseNext: (kind = 'starting', { method, retryAfterMs = 2000 } = {}) => void refusals.push({ kind, method, retryAfterMs }),
     /** The cogent does the app's next request (of `method`, when given), and the socket closes before the answer. */
     loseNextAnswer: method => void losses.push({ method }),
@@ -400,6 +402,7 @@ async function runDefaultScript(peer, steps) {
     const list = peer.senses(sensor).slice(from)
     list.forEach((entry, index) => {
       check(entry.frame.params.seq === index + 1, `push ${index + 1} of ${sensor} has seq ${entry.frame.params.seq}`)
+      check(typeof entry.frame.id === 'string' && entry.frame.id.length > 0, `push ${index + 1} of ${sensor} has no id: every frame carries one`)
       // Measured where it arrives, so with some room for the road.
       if (index) check(entry.at - list[index - 1].at >= intervalMs * 0.6,
         `two pushes of ${sensor} came ${entry.at - list[index - 1].at} ms apart, under the interval of ${intervalMs} ms`)
@@ -696,9 +699,13 @@ async function runDefaultScript(peer, steps) {
     },
     async unsupported() {
       expectKind(await peer.request('frobnicate', { how: 'gently' }), 'unsupported', 'a request with an unknown method')
-      // An unknown notification is ignored: the connection goes on.
+      // A method the app does not know is taken for a request, whatever the cogent meant: it is answered
+      // `unsupported`, and the connection goes on.
+      const mark = peer.received.length
       peer.notify('frobnicated', { how: 'gently' })
-      expectResult(await peer.act('echo', { still: 'here' }), { result: { still: 'here' } }, 'act echo after an unknown notification')
+      await peer.until(() => peer.received.slice(mark).some(({ frame, unasked }) => unasked && frame.error?.data?.code === 'unsupported'),
+        { what: 'unsupported for an unknown method the peer sent as a notification' })
+      expectResult(await peer.act('echo', { still: 'here' }), { result: { still: 'here' } }, 'act echo after an unknown method')
     },
     async too_large() {
       // A hundred thousand lines are more than the 1048576 bytes of one frame.
