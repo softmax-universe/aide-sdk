@@ -21,13 +21,13 @@ It needs Node 24 or newer and `npm ci` at the root of this repository (for the `
   this is not it, or if no frame comes within the time limit (2000 ms unless set). It reads no header, cookie or
   URL parameter.
 - Then sends `{"binding":{"frontend_id":"<uuid>","version":"2","max_message_bytes":1048576}}` and, at once,
-  `{"jsonrpc":"2.0","method":"aide.presence","params":{"present":<whether the cogent is there>}}`. It sends
+  `{"jsonrpc":"2.0","id":"<uuid>","method":"aide.presence","params":{"present":<whether the cogent is there>}}`. It sends
   `aide.presence` again each time the test moves the cogent away or back.
 - Once bound, closes a socket that sends a binary frame with code 1003 and one that sends a frame over
   `max_message_bytes` with 1009, and drops a text frame that is not one JSON object.
-- While the cogent is away it refuses every request (a frame with `id` and `method`) with
+- While the cogent is away it refuses every frame the app sends, whatever it is, under the frame's `id`, with
   `{"code":-32000,"message":"...","data":{"code":"starting","retry_after_ms":2000}}` (or `paused` or `gone`, without
-  `retry_after_ms`, when the test says so), and drops notifications. A test can also have it refuse one request
+  `retry_after_ms`, when the test says so); a frame with no `id` is dropped. A test can also have it refuse one frame
   with any of the relay's kinds, `forbidden` and `unavailable` included, while the cogent is there.
 - It plays both ends in one process, so the wrapper the relay puts around frames to and from the cogent
   (`frontend_id`, `trace_context`) and the frame `frontend.closed` do not exist here.
@@ -85,12 +85,12 @@ The methods act on the app bound most recently, and wait for one if none is boun
 | `pull(sensor, args, { id, timeoutMs })` | The same for `pull`. |
 | `subscribe(sensor, intervalMs, { id, timeoutMs })`, `unsubscribe(sensor, …)` | The same for `subscribe` and `unsubscribe`. |
 | `request(method, params, { id, timeoutMs })` | The same for any method, such as one the app does not know. |
-| `notify(method, params)` | Sends a notification to the app. |
+| `notify(method, params)` | Sends the app a frame, under an `id` of its own, that the peer expects no answer to. |
 | `senses(sensor)` | Every `sense` received for that sensor so far, oldest first, as received entries. |
 | `sense(sensor, { timeoutMs, from })` | Resolves with the next `sense` for that sensor not yet handed out. |
 | `say(text, { asks, push })` | Adds a cogent message to the thread and pushes it as `chat.message`; with `asks: true` it is a question. With `push: false` it is added and not pushed, as when the app was away or a push was lost. Returns the message. |
 | `setChatState({ busy, activity, error })` | Sends `chat.state`. |
-| `setPresent(present, { as })` | The cogent leaves (`false`) or comes back (`true`): sends `aide.presence`. While it is away, requests are refused as `as`: `'starting'` (the default), `'paused'` or `'gone'`. |
+| `setPresent(present, { as })` | The cogent leaves (`false`) or comes back (`true`): sends `aide.presence`. While it is away, every frame is refused as `as`: `'starting'` (the default), `'paused'` or `'gone'`. |
 | `closeApp(code = 1012)` | Closes the app's socket. |
 | `refuseNext(kind = 'starting', { method, retryAfterMs })` | The relay refuses the app's next request (the next one of `method`, when given) with that kind (`starting`, `paused`, `gone`, `forbidden`, `unavailable`, or any other string), though the cogent is there. |
 | `loseNextAnswer(method)` | The cogent does the app's next request (of `method`, when given) and the socket closes with 1012 in place of the answer. |
@@ -106,8 +106,8 @@ The methods act on the app bound most recently, and wait for one if none is boun
 | `close()` | Ends every socket and stops listening. |
 
 A received entry is `{ connection, at, frame }`: the index of the connection, milliseconds since the peer started,
-and the frame as parsed. It also has `refused: '<kind>'` when the relay refused the request, `dropped: true` for a
-notification sent while the cogent was away, `effect: true` on a `chat.send` that added a message, and `unasked:
+and the frame as parsed. It also has `refused: '<kind>'` when the relay refused the frame, `dropped: true` for a
+frame with no `id` sent while the cogent was away, `effect: true` on a `chat.send` that added a message, and `unasked:
 true` on an answer to a request the peer did not make. A text frame that is not a JSON object is recorded as
 `{ "unreadable": "<text>" }` with `dropped: true`. A frame handed out by one wait is not handed out by another.
 
@@ -246,7 +246,7 @@ The steps, in order, by their names in the report. "The cogent" and "the relay" 
 | `act_success` | `act echo` with nested arguments is answered `{ "result": <the same> }`. |
 | `act_errors` | `act refuse` with each of the five kinds is answered with `{ "code": -32000, "message": <non-empty>, "data": { "code": <kind> } }`, `busy` with `retry_after_ms: 500`. `act nope` is answered `not_found`. |
 | `act_repeated_id` | With `clicks` subscribed again, `act click {"times":1}` is sent twice under one `id`. Both answers are the same and one event is pushed, not two. |
-| `unsupported` | A request with the method `frobnicate` is answered `unsupported`. A notification `frobnicated` is ignored: `act echo` still works. |
+| `unsupported` | A request with the method `frobnicate` is answered `unsupported`. A frame with the method `frobnicated`, sent as a notification, is answered `unsupported` too, since the method is all the app has to go by, and `act echo` still works. |
 | `too_large` | `pull document {"from":1,"to":100000}`, whose answer is over 1048576 bytes, is answered `too_large`. `act echo` still works. |
 
 The pushes of one subscription are checked throughout: `seq` counts from 1 with none missing, and two pushes are

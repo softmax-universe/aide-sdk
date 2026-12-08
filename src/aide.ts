@@ -236,6 +236,8 @@ export interface AideOptions {
 }
 
 const subprotocol = 'aide.2'
+/** The methods this side receives that are notifications. Every frame has an id, so the method alone says. */
+const notifications: ReadonlySet<string> = new Set(['chat.message', 'chat.state', 'aide.presence'])
 const namePattern = /^[a-z][a-z0-9_]{0,63}$/
 const guideLimitBytes = 32 * 1024
 /** This side's own time limit on a request it made. The outcome is unknown after it. */
@@ -381,8 +383,8 @@ class Socket {
       const { id, method } = frame
       const params = isObject(frame.params) ? frame.params : {}
       if (typeof method === 'string') {
-        if (typeof id === 'string' || typeof id === 'number') on.request(this, id, method, params)
-        else on.notification(this, method, params)
+        if (notifications.has(method)) on.notification(this, method, params)
+        else if (typeof id === 'string' || typeof id === 'number') on.request(this, id, method, params)
       } else if (typeof id === 'string') {
         this.waiting.get(id)?.settle(frame)
       }
@@ -1251,7 +1253,7 @@ class Aide {
     const { name, subscribe: part } = held.sensor
     const live = () => socket.open && socket.subscriptions.get(name) === held
     if (!live() || !part) return
-    const head = `{"jsonrpc":"2.0","method":"sense","params":{"sensor":${JSON.stringify(name)},"seq":${held.seq + 1},`
+    const head = `{"jsonrpc":"2.0","id":"${crypto.randomUUID()}","method":"sense","params":{"sensor":${JSON.stringify(name)},"seq":${held.seq + 1},`
     if (part.reports === 'state') {
       if (!held.due || held.reading) return
       held.due = false

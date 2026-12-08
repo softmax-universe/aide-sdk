@@ -1,6 +1,6 @@
 {
   "name": "@softmax-universe/aide",
-  "version": "0.5.1",
+  "version": "0.6.0",
   "type": "module",
   "description": "TypeScript client for AIDE 2: an app's link to its person's Softmax cogent",
   "files": [

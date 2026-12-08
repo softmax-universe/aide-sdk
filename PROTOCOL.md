@@ -2,7 +2,7 @@
 
 AIDE 2 is the protocol between an **app** and a **cogent**. The app is a program a person uses (a game client, a
 music editor, a web page) that has this SDK built in. The cogent is that person's agent, running in their Softmax
-workspace. A **relay** sits between them and carries frames; it does not read them.
+workspace. A **relay** sits between them and carries frames; it reads no more of one than its `id`.
 
 This file is the whole protocol. There is no other contract, schema file or generated type. It replaces the AIDE
 1.0.0 contract (`asyncapi.json`), which had about forty operations.
@@ -37,23 +37,23 @@ HTTP carries a PUT or a GET.
 
 ### What the relay does
 
-The relay carries any JSON object from an app to the cogent and back. It checks nothing in a frame except its size.
+The relay carries any JSON object from an app to the cogent and back. It reads nothing in a frame except its size
+and its `id`, and it treats every frame alike: it does not know which methods exist, or which frames are requests.
 It closes a socket that sends a binary frame (code 1003) or a frame over the limit (1009), and drops a text frame
 that is not one JSON object. It refuses an upgrade that does not ask for exactly `aide.2`.
 It originates four frames and no others:
 
 - The binding, above.
-- `{"jsonrpc":"2.0","method":"aide.presence","params":{"present":true|false}}` to each app, when it binds and
+- `{"jsonrpc":"2.0","id":"<uuid>","method":"aide.presence","params":{"present":true|false}}` to each app, when it binds and
   whenever the cogent arrives or leaves. A cogent connection that replaces another arrives, so `present: true` can
   follow `present: true`.
 - To the cogent, when an app's socket closes: the frame for `frontend.closed` (below).
-- A refusal, when an app sends a request (a frame with both `id` and `method`) while no cogent is connected:
+- A refusal, when an app sends a frame while no cogent is connected, under that frame's `id`, whatever the frame is:
   `{"jsonrpc":"2.0","id":<id>,"error":{"code":-32000,"message":"...","data":{"code":"starting","retry_after_ms":2000}}}`.
-  The `data.code` is `starting` (the workspace is being woken; send the same request again, with the same id, after
+  The `data.code` is `starting` (the workspace is being woken; send the same frame again, with the same id, after
   `retry_after_ms` or when presence turns true), `paused` (its owner paused it), `gone` (it no longer exists),
   `forbidden` (this person may not use it) or `unavailable` (the relay could not find out; try again).
-  A request from an app is what wakes a sleeping workspace. Frames without an `id` sent while no cogent is connected
-  are dropped.
+  Any frame from an app wakes a sleeping workspace. An app ignores a refusal of a frame it expects no answer to.
 
 The relay keeps no record of requests in flight: it does not time them out, count them, or answer for a side that
 left. Each side sets its own time limit on a request it made.
@@ -62,16 +62,29 @@ Frames to and from the cogent are wrapped, because one cogent serves many apps:
 `{"frontend_id":"<uuid>","message":{...}}`. The relay adds a `trace_context` object to the wrapper it sends, which
 the cogent may send back on its answer or leave out. A wrapped frame may be up to 256 bytes larger than
 `max_message_bytes`, so the cogent's socket must accept that much. The relay tells the cogent an app left with
-`{"frontend_id":"<uuid>","message":{"jsonrpc":"2.0","method":"frontend.closed"}}`. If a second cogent binds, it
+`{"frontend_id":"<uuid>","message":{"jsonrpc":"2.0","id":"<uuid>","method":"frontend.closed"}}`. If a second cogent binds, it
 replaces the first, whose socket is closed.
 
 ## Envelope
 
 Frames between app and cogent are JSON-RPC 2.0:
 
-- A request: `{"jsonrpc":"2.0","id":"<uuid>","method":"...","params":{...}}`.
-- A notification: the same without `id`. It gets no answer.
-- An answer: `{"jsonrpc":"2.0","id":"<same>","result":{...}}` or `{"jsonrpc":"2.0","id":"<same>","error":{...}}`.
+- A request or a notification: `{"jsonrpc":"2.0","id":"<uuid>","method":"...","params":{...}}`.
+- An answer to a request: `{"jsonrpc":"2.0","id":"<the request's>","result":{...}}` or
+  `{"jsonrpc":"2.0","id":"<the request's>","error":{...}}`.
+
+Every frame has an `id`, which its sender makes: a UUID, new for each request and each notification. It ties an
+answer to its request and marks a frame sent again as the same frame. It never says what kind of frame this is.
+The `method` alone does: a request gets an answer and a notification gets none, and which methods are which is
+fixed here.
+
+| Notification | From |
+| --- | --- |
+| `sense` | app |
+| `chat.message`, `chat.state` | cogent |
+| `aide.presence`, `frontend.closed` | relay |
+
+Every other method is a request.
 
 An error is `{"code":-32000,"message":"<for a person or a model to read>","data":{"code":"<kind>"}}`. The kinds:
 
@@ -87,8 +100,8 @@ An error is `{"code":-32000,"message":"<for a person or a model to read>","data"
 | `inference_unavailable` | The cogent cannot think now. `data.reason` is `budget_exhausted`, `rate_limited` or `provider_unavailable`; `data.until` may give a time. |
 | `starting`, `paused`, `gone`, `unavailable` | From the relay only, as above. |
 
-A side that receives a method it does not know answers `unsupported` (a request) or ignores it (a notification). A
-side ignores members of `params` or `result` it does not know. This is how the protocol grows.
+A side that receives a method it does not know takes it for a request and answers `unsupported`; the sender of a
+notification ignores an answer to it. A side ignores members of `params` or `result` it does not know. This is how the protocol grows.
 
 A request may be sent again with the same `id` when its outcome is unknown (the socket closed, or no answer came).
 The receiver must treat a repeated `id` as the same request: `chat.send` and `hello` are safe to repeat; an app must
