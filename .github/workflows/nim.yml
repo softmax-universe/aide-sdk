@@ -5,12 +5,16 @@ on:
     paths:
       - 'nim/**'
       - 'tests/system/cogent-peer.mjs'
+      - 'tests/system/softmax-stand-in.mjs'
+      - 'src/**'
       - 'package-lock.json'
       - '.github/workflows/nim.yml'
   pull_request:
     paths:
       - 'nim/**'
       - 'tests/system/cogent-peer.mjs'
+      - 'tests/system/softmax-stand-in.mjs'
+      - 'src/**'
       - 'package-lock.json'
       - '.github/workflows/nim.yml'
   # windy is fetched at its master, which changes under this client.
@@ -48,6 +52,9 @@ jobs:
           cache: npm
       - run: npm ci
         working-directory: .
+      # The sign-in test runs the npm package's softmax-sign-in against tests/system/softmax-stand-in.mjs.
+      - run: npm run build
+        working-directory: .
       - name: Fetch windy and the packages it needs
         working-directory: ${{ runner.temp }}
         run: |
@@ -62,3 +69,4 @@ jobs:
       # The peer's whole default script.
       - run: nim r --hints:off --path:src --path:"$WINDY" tests/test_cogent_peer.nim
       - run: nim r --hints:off --path:src --path:"$WINDY" tests/test_link_scenarios.nim
+      - run: nim r --hints:off --path:src --path:"$WINDY" tests/test_sign_in.nim

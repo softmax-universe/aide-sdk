@@ -15,13 +15,20 @@
     "./server": {
       "types": "./dist/server.d.ts",
       "import": "./dist/server.js"
+    },
+    "./node": {
+      "types": "./dist/node.d.ts",
+      "import": "./dist/node.js"
     }
   },
+  "bin": {
+    "softmax-sign-in": "dist/sign-in-cli.js"
+  },
   "scripts": {
-    "build": "tsc && esbuild src/index.ts --bundle --format=esm --platform=neutral --target=es2022 --packages=external --outfile=dist/index.js && esbuild src/server.ts --bundle --format=esm --platform=node --target=node24 --packages=external --external:./index.js --outfile=dist/server.js",
+    "build": "tsc && esbuild src/index.ts --bundle --format=esm --platform=neutral --target=es2022 --packages=external --outfile=dist/index.js && esbuild src/server.ts --bundle --format=esm --platform=node --target=node24 --packages=external --external:./index.js --outfile=dist/server.js && esbuild src/node.ts --bundle --format=esm --platform=node --target=node24 --packages=external --external:./index.js --outfile=dist/node.js && esbuild src/sign-in-cli.ts --bundle --format=esm --platform=node --target=node24 --packages=external --external:./node.js --banner:js=\"#!/usr/bin/env node\" --outfile=dist/sign-in-cli.js",
     "typecheck": "tsc --noEmit",
     "prepack": "npm run build",
-    "test": "node tests/system/installed-client.mjs && node tests/system/installed-client.mjs --custom-websocket && node tests/system/website-workspace.mjs"
+    "test": "node tests/system/installed-client.mjs && node tests/system/installed-client.mjs --custom-websocket && node tests/system/website-workspace.mjs && node tests/system/node-sign-in.mjs"
   },
   "devDependencies": {
     "@types/node": "26.6.5",

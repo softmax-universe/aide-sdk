@@ -5,12 +5,16 @@ on:
     paths:
       - 'qt/**'
       - 'tests/system/cogent-peer.mjs'
+      - 'tests/system/softmax-stand-in.mjs'
+      - 'src/**'
       - 'package-lock.json'
       - '.github/workflows/qt.yml'
   pull_request:
     paths:
       - 'qt/**'
       - 'tests/system/cogent-peer.mjs'
+      - 'tests/system/softmax-stand-in.mjs'
+      - 'src/**'
       - 'package-lock.json'
       - '.github/workflows/qt.yml'
   workflow_dispatch:
@@ -34,6 +38,8 @@ jobs:
           node-version: '24'
           cache: npm
       - run: npm ci
+      # test_sign_in runs the npm package's softmax-sign-in against tests/system/softmax-stand-in.mjs.
+      - run: npm run build
       - run: cmake -S qt -B qt/build -G Ninja -DCMAKE_BUILD_TYPE=Debug
       - run: cmake --build qt/build
       - run: ctest --test-dir qt/build --output-on-failure
