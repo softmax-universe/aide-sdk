@@ -22,9 +22,35 @@ proc softmaxServer*(): string =
   result = getEnv("SOFTMAX_API_URL", DefaultServer)
   result.removeSuffix('/')
 
+proc stripYamlComment(text: string): string =
+  var quote = '\0'
+  var i = 0
+  while i < text.len:
+    let ch = text[i]
+    if quote == '\'':
+      if ch == '\'':
+        if i + 1 < text.len and text[i + 1] == '\'':
+          inc i
+        else:
+          quote = '\0'
+    elif quote == '"':
+      if ch == '\\':
+        inc i
+      elif ch == '"':
+        quote = '\0'
+    else:
+      if ch in {'\'', '"'}:
+        quote = ch
+      elif ch == '#' and (i == 0 or text[i - 1] in {' ', '\t'}):
+        return text[0 ..< i].strip(leading = false)
+    inc i
+  text.strip(leading = false)
+
 proc unquoted(text: string): string =
-  result = text.strip()
-  if result.len >= 2 and result[0] == result[^1] and result[0] in {'\'', '"'}:
+  result = stripYamlComment(text).strip()
+  if result.len >= 2 and result[0] == '\'' and result[^1] == '\'':
+    result = result[1 ..< result.high].replace("''", "'")
+  elif result.len >= 2 and result[0] == '"' and result[^1] == '"':
     result = result[1 ..< result.high]
 
 proc savedCredential*(credentials, server: string): string =

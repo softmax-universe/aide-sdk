@@ -8,7 +8,7 @@ publish = false
 
 [features]
 default = ["native-auth"]
-native-auth = ["dep:base64", "dep:getrandom", "dep:reqwest"]
+native-auth = ["dep:reqwest"]
 
 # The browser sign-in as a program, for a Nim or Qt program to run.
 [[bin]]
@@ -16,9 +16,7 @@ name = "softmax-sign-in"
 required-features = ["native-auth"]
 
 [dependencies]
-base64 = { version = "0.23", optional = true }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
-getrandom = { version = "0.4", optional = true }
 reqwest = { version = "0.13", optional = true, features = ["json"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 rustls-platform-verifier = "0.7"

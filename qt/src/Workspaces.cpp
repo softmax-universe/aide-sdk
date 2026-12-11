@@ -11,11 +11,42 @@ namespace softmax::aide {
 
 namespace {
 
+QString stripYamlComment(const QString& text)
+{
+	QChar quote;
+	for (qsizetype i = 0; i < text.size(); ++i)
+	{
+		const QChar ch = text.at(i);
+		if (quote == QLatin1Char('\''))
+		{
+			if (ch == QLatin1Char('\''))
+			{
+				if (i + 1 < text.size() && text.at(i + 1) == QLatin1Char('\'')) { ++i; }
+				else { quote = QChar(); }
+			}
+		}
+		else if (quote == QLatin1Char('"'))
+		{
+			if (ch == QLatin1Char('\\')) { ++i; }
+			else if (ch == QLatin1Char('"')) { quote = QChar(); }
+		}
+		else
+		{
+			if (ch == QLatin1Char('\'') || ch == QLatin1Char('"')) { quote = ch; }
+			else if (ch == QLatin1Char('#') && (i == 0 || text.at(i - 1).isSpace())) { return text.left(i).trimmed(); }
+		}
+	}
+	return text.trimmed();
+}
+
 QString unquoted(const QString& text)
 {
-	const QString trimmed = text.trimmed();
-	if (trimmed.size() >= 2 && trimmed.front() == trimmed.back()
-		&& (trimmed.front() == QLatin1Char('\'') || trimmed.front() == QLatin1Char('"')))
+	const QString trimmed = stripYamlComment(text).trimmed();
+	if (trimmed.size() >= 2 && trimmed.front() == QLatin1Char('\'') && trimmed.back() == QLatin1Char('\''))
+	{
+		return trimmed.mid(1, trimmed.size() - 2).replace(QLatin1String("''"), QLatin1String("'"));
+	}
+	if (trimmed.size() >= 2 && trimmed.front() == QLatin1Char('"') && trimmed.back() == QLatin1Char('"'))
 	{
 		return trimmed.mid(1, trimmed.size() - 2);
 	}
