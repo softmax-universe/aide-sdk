@@ -8,7 +8,7 @@ publish = false
 
 [features]
 default = ["native-auth"]
-native-auth = ["dep:base64", "dep:getrandom", "dep:reqwest", "dep:serde"]
+native-auth = ["dep:base64", "dep:getrandom", "dep:reqwest"]
 
 # The browser sign-in as a program, for a Nim or Qt program to run.
 [[bin]]
@@ -22,7 +22,7 @@ getrandom = { version = "0.4", optional = true }
 reqwest = { version = "0.13", optional = true, features = ["json"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 rustls-platform-verifier = "0.7"
-serde = { version = "1", optional = true, features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }

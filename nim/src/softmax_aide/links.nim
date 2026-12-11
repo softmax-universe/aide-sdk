@@ -96,6 +96,11 @@ type
     AideConnecting ## No socket is bound: one is on its way.
     AideBound      ## The relay has bound a socket.
     AideClosed     ## `close` was called.
+  AideEpisode* = object
+    ## The episode the cogent attached to this connection in its `hello`
+    ## answer.
+    appId*, traceId*: string
+    otelTraceId*: Option[string]
   AideConnection* = object
     ## What a host can show of the link.
     socket*: AideSocket
@@ -108,6 +113,8 @@ type
     error*: AideFailure ## Why the link is not ready, when it is none of
                         ## those: no credential, a refused one, a refused
                         ## `hello`.
+    episode*: Option[AideEpisode] ## The episode the cogent attached to this
+                                  ## connection in its `hello` answer, if any.
   AideMessage* = object
     ## One message of the thread.
     seq*: int
@@ -313,10 +320,41 @@ proc ask(link: AideLink, kind: CallKind, id, name, params: string) =
   link.transmit("{\"jsonrpc\":\"2.0\",\"id\":" & escapeJson(id) &
     ",\"method\":" & escapeJson(name) & ",\"params\":" & params & "}")
 
+proc isValidOtelTraceId(id: string): bool =
+  if id.len != 32:
+    return false
+  for ch in id:
+    if ch notin {'0' .. '9', 'a' .. 'f'}:
+      return false
+  true
+
+proc parseEpisode(node: JsonNode): Option[AideEpisode] =
+  if node == nil or node.kind != JObject:
+    return none(AideEpisode)
+  let
+    appIdNode = node{"appId"}
+    traceIdNode = node{"traceId"}
+  if appIdNode == nil or appIdNode.kind != JString or
+      traceIdNode == nil or traceIdNode.kind != JString:
+    return none(AideEpisode)
+  let
+    appId = appIdNode.getStr
+    traceId = traceIdNode.getStr
+  if appId.strip.len == 0 or traceId.strip.len == 0:
+    return none(AideEpisode)
+  var otelTraceId = none(string)
+  let otelNode = node{"otelTraceId"}
+  if otelNode != nil and otelNode.kind != JNull:
+    if otelNode.kind != JString or not isValidOtelTraceId(otelNode.getStr):
+      return none(AideEpisode)
+    otelTraceId = some(otelNode.getStr)
+  some(AideEpisode(appId: appId, traceId: traceId, otelTraceId: otelTraceId))
+
 proc noteRefusal(link: AideLink, kind: string) =
   if kind in ["starting", "paused", "gone"]:
     link.state.ready = false
     link.state.workspace = kind
+    link.state.episode = none(AideEpisode)
 
 # Registration
 
@@ -553,6 +591,7 @@ proc sendHello(link: AideLink) =
     ",\"method\":\"hello\",\"params\":" & link.hello.text & "}"
   if not link.fits(frame):
     link.state.ready = false
+    link.state.episode = none(AideEpisode)
     link.state.error = failure("too_large",
       "This app's registration does not fit in one frame.")
     return
@@ -575,6 +614,7 @@ proc greet(link: AideLink) =
 proc helloRefused(link: AideLink, error: AideFailure) =
   let now = clock()
   link.state.ready = false
+  link.state.episode = none(AideEpisode)
   if error.kind == "starting" and link.hello.starting + 1 < StartingAttempts and
       now - link.hello.startedAt < StartingDeadline:
     # Presence turning true sends its own `hello`, which replaces this one.
@@ -726,11 +766,14 @@ proc answered(link: AideLink, id: string, frame: JsonNode) =
       discard
     elif error.kind.len > 0:
       link.helloRefused(error)
+    elif link.presence == CogentAway:
+      discard
     else:
       link.hello.answered = true
       link.state.ready = true
       link.state.workspace = ""
       link.state.error = AideFailure()
+      link.state.episode = parseEpisode(answer{"episode"})
       link.greeted(answer{"chat"})
   of CallHistory:
     if error.kind.len > 0:
@@ -762,13 +805,20 @@ proc notified(link: AideLink, name: string, params: JsonNode) =
     # one there now is a new connection.
     link.subscriptions.clear()
     if link.presence == CogentAway:
+      if not first:
+        if link.hello.id.len > 0:
+          link.calls.del(link.hello.id)
+        link.hello = Hello()
       link.state.ready = false
+      link.state.episode = none(AideEpisode)
       return
     link.state.workspace = ""
     # The relay's first word on presence needs no `hello`: the one sent at
     # the binding is already on its way.
     if first:
       return
+    link.state.ready = false
+    link.state.episode = none(AideEpisode)
     link.greet()
     # After the `hello`, so that a message that waited for the cogent
     # follows it.

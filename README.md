@@ -79,6 +79,7 @@ there is no credential, the client stops: `connection.socket` becomes `closed` w
 | `ready` | Whether the cogent has answered this connection's `hello`: it knows the app, and chat works. |
 | `workspace` | `starting`, `paused` or `gone`: what the relay last said when it refused a request for want of a cogent. Absent once the cogent is back. |
 | `error` | Why the link is not ready, when it is none of those: a refused credential (`unauthorized`), or a `hello` refused for good, as with the relay's `forbidden`. |
+| `episode` | Optional `{ appId, traceId, otelTraceId? }` returned in the latest `hello` answer. Absent when omitted, malformed, or not ready. |
 
 ## Actuators: what the cogent can do
 
@@ -437,7 +438,7 @@ What differs from the TypeScript client is what Rust asks for, and a little that
   returning an `AideError` whose kind is `invalid`, `failed`, `forbidden`, `busy`, `not_found` or `too_large`
   (`.with("retry_after_ms", 500)` adds to its data). A state sensor's `read` is a plain function, called on the
   client's task at most once per interval, so it should only copy out what the app already has.
-- **The connection.** `aide.connection()` is `{ socket, present, ready, workspace, error }` as in the table above,
+- **The connection.** `aide.connection()` is `{ socket, present, ready, workspace, error, episode }` as in the table above,
   and `aide.watch_connection()` is a `tokio::sync::watch` receiver of it. `aide.reconnect()` skips the current
   pause. The client pings the socket every 20 seconds and connects again when nothing has come back for 60.
 - **Chat.** `chat.send` queues the message when it is called, behind the ones sent before it, and its future
@@ -541,7 +542,7 @@ What the app calls:
 | `sensor.remove()`, `actuator.remove()` | Takes it out of the registration. |
 | `link.send(text, context)`, `link.cancel()` | The person's message (returns its id); stop the cogent's work. |
 | `link.messages`, `link.chat`, `link.pending` | The thread's messages in order; thread, busy, activity and error; messages not taken yet. |
-| `link.connection`, `link.status` | `socket`, `present`, `ready`, `workspace`, `error`; and the same in words for the person. |
+| `link.connection`, `link.status` | `socket`, `present`, `ready`, `workspace`, `error`, `episode`; and the same in words for the person. |
 | `link.processPending()`, `link.take()`, `link.close()` | Every frame; what happened since the last call; the end. |
 
 The link handles the credential frame and the binding; `hello` after each binding,

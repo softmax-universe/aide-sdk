@@ -19,7 +19,9 @@ use tokio_tungstenite::tungstenite::{Message as Frame, Utf8Bytes};
 use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream};
 
 use super::chat::{Thread, backoff, retryable, starting_delay};
-use super::{AideError, Connection, Options, Registry, Reports, Shared, Socket, Workspace};
+use super::{
+    AideEpisode, AideError, Connection, Options, Registry, Reports, Shared, Socket, Workspace,
+};
 
 const SUBPROTOCOL: &str = "aide.2";
 /// This side's own time limit on a request it made, and on a connection
@@ -286,6 +288,7 @@ impl Client {
                     ready: false,
                     workspace: connection.workspace,
                     error: refused,
+                    episode: None,
                 };
             });
             let waited = tokio::time::sleep(pause);
@@ -313,6 +316,7 @@ impl Client {
                 ready: false,
                 workspace: None,
                 error: fatal,
+                episode: None,
             };
         });
         // Whatever still asks is told there is nothing to ask.
@@ -443,6 +447,7 @@ impl<'a> Bound<'a> {
                 ready: false,
                 workspace: None,
                 error: None,
+                episode: None,
             };
         });
         // `hello` is the first frame after the binding; whatever waited
@@ -716,6 +721,9 @@ impl<'a> Bound<'a> {
         let Some((_, waiter)) = self.waiting.remove(id) else {
             return;
         };
+        if matches!(waiter, Waiter::Hello(run) if run != self.hello_run) {
+            return;
+        }
         if let Err(error) = &reply {
             let workspace = match error.kind.as_str() {
                 "starting" => Some(Workspace::Starting),
@@ -727,6 +735,7 @@ impl<'a> Bound<'a> {
                 self.client.set_connection(|connection| {
                     connection.ready = false;
                     connection.workspace = workspace;
+                    connection.episode = None;
                 });
             }
         }
@@ -757,26 +766,38 @@ impl<'a> Bound<'a> {
         // or the one there now is a new connection.
         self.subscriptions.clear();
         if !present {
+            if !first {
+                self.hello_run += 1;
+                self.hello = None;
+            }
             self.client.set_connection(|connection| {
                 connection.present = false;
                 connection.ready = false;
+                connection.episode = None;
+            });
+            return;
+        }
+        // The relay's first word on presence needs no `hello`: the one sent
+        // at the binding is already on its way. Every later `true` is a
+        // cogent connection that has not heard from this app, whether or
+        // not a `false` came before it.
+        if first {
+            self.client.set_connection(|connection| {
+                connection.present = true;
+                connection.workspace = None;
             });
             return;
         }
         self.client.set_connection(|connection| {
             connection.present = true;
+            connection.ready = false;
             connection.workspace = None;
+            connection.episode = None;
         });
-        // The relay's first word on presence needs no `hello`: the one sent
-        // at the binding is already on its way. Every later `true` is a
-        // cogent connection that has not heard from this app, whether or
-        // not a `false` came before it.
-        if !first {
-            self.greet();
-            // After the `hello`, so that a request that waited for the
-            // cogent follows it.
-            self.client.link.send_modify(|link| link.turn += 1);
-        }
+        self.greet();
+        // After the `hello`, so that a request that waited for the
+        // cogent follows it.
+        self.client.link.send_modify(|link| link.turn += 1);
     }
 
     /// A sensor or an actuator was added or removed.
@@ -866,6 +887,7 @@ impl<'a> Bound<'a> {
             self.client.set_connection(|connection| {
                 connection.ready = false;
                 connection.error = error;
+                connection.episode = None;
             });
             return;
         }
@@ -882,10 +904,15 @@ impl<'a> Bound<'a> {
                 if let Some(hello) = &mut self.hello {
                     hello.answered = true;
                 }
+                if self.present == Some(false) {
+                    return;
+                }
+                let episode = result.get("episode").and_then(AideEpisode::from_value);
                 self.client.set_connection(|connection| {
                     connection.ready = true;
                     connection.workspace = None;
                     connection.error = None;
+                    connection.episode = episode;
                 });
                 self.thread
                     .greeted(result.get("chat").unwrap_or(&Value::Null));
@@ -907,12 +934,23 @@ impl<'a> Bound<'a> {
         } else if retryable(&error) {
             self.hello_attempt += 1;
             if self.hello_attempt < HELLO_ATTEMPTS {
+                self.client.set_connection(|connection| {
+                    connection.ready = false;
+                    connection.episode = None;
+                });
                 self.after(backoff(self.hello_attempt), Timer::Hello(run));
+            } else {
+                self.client.set_connection(|connection| {
+                    connection.ready = false;
+                    connection.error = Some(error);
+                    connection.episode = None;
+                });
             }
         } else if !error.is("paused") && !error.is("gone") {
             self.client.set_connection(|connection| {
                 connection.ready = false;
                 connection.error = Some(error);
+                connection.episode = None;
             });
         }
     }

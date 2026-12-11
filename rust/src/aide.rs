@@ -472,6 +472,40 @@ pub enum Workspace {
     Gone,
 }
 
+/// The episode the cogent attached to this connection in its `hello` answer.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AideEpisode {
+    pub app_id: String,
+    pub trace_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub otel_trace_id: Option<String>,
+}
+
+fn otel_trace_id_ok(id: &str) -> bool {
+    id.len() == 32
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+impl AideEpisode {
+    /// Parses and validates an optional `episode` member of a `hello` answer.
+    pub(crate) fn from_value(value: &Value) -> Option<Self> {
+        if !value.is_object() {
+            return None;
+        }
+        let episode: Self = serde_json::from_value(value.clone()).ok()?;
+        episode.is_valid().then_some(episode)
+    }
+
+    pub(crate) fn is_valid(&self) -> bool {
+        !self.app_id.trim().is_empty()
+            && !self.trace_id.trim().is_empty()
+            && self.otel_trace_id.as_deref().is_none_or(otel_trace_id_ok)
+    }
+}
+
 /// What a host can show of the link to the cogent.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Connection {
@@ -487,6 +521,9 @@ pub struct Connection {
     /// credential (`unauthorized`), or a `hello` refused for good, as with
     /// the relay's `forbidden`.
     pub error: Option<AideError>,
+    /// The episode the cogent attached to this connection in its `hello`
+    /// answer, if any.
+    pub episode: Option<AideEpisode>,
 }
 
 /// What the handles and the connection's task share.
@@ -547,6 +584,7 @@ pub fn connect(
         ready: false,
         workspace: None,
         error: None,
+        episode: None,
     });
     let shared = Arc::new(Shared {
         connection,
@@ -795,5 +833,71 @@ mod tests {
                 json!({ "name": "echo", "description": "Returns its arguments.", "args": { "type": "object" } })
             ]
         );
+    }
+
+    #[test]
+    fn episode_parses_and_validates_camel_case_fields() {
+        let full = json!({
+            "appId": "light-vs-dark",
+            "traceId": "trc_123",
+            "otelTraceId": "0123456789abcdef0123456789abcdef",
+            "extra": true
+        });
+        let parsed = AideEpisode::from_value(&full).unwrap();
+        assert_eq!(
+            parsed,
+            AideEpisode {
+                app_id: "light-vs-dark".into(),
+                trace_id: "trc_123".into(),
+                otel_trace_id: Some("0123456789abcdef0123456789abcdef".into()),
+            }
+        );
+        assert_eq!(
+            serde_json::to_value(&parsed).unwrap(),
+            json!({
+                "appId": "light-vs-dark",
+                "traceId": "trc_123",
+                "otelTraceId": "0123456789abcdef0123456789abcdef"
+            })
+        );
+
+        let without_otel = AideEpisode::from_value(&json!({
+            "appId": "light-vs-dark",
+            "traceId": "trc_456"
+        }))
+        .unwrap();
+        assert_eq!(without_otel.otel_trace_id, None);
+        assert_eq!(
+            serde_json::to_value(&without_otel).unwrap(),
+            json!({ "appId": "light-vs-dark", "traceId": "trc_456" })
+        );
+
+        let null_otel = AideEpisode::from_value(&json!({
+            "appId": "light-vs-dark",
+            "traceId": "trc_789",
+            "otelTraceId": null
+        }))
+        .unwrap();
+        assert_eq!(null_otel.otel_trace_id, None);
+
+        for malformed in [
+            json!(null),
+            json!("string"),
+            json!([]),
+            json!(["light-vs-dark", "trc_1", null]),
+            json!(["light-vs-dark", "trc_1", "0123456789abcdef0123456789abcdef"]),
+            json!({ "appId": "", "traceId": "trc_1" }),
+            json!({ "appId": "   ", "traceId": "trc_1" }),
+            json!({ "appId": "app", "traceId": "" }),
+            json!({ "appId": "app", "traceId": "   " }),
+            json!({ "appId": "app" }),
+            json!({ "traceId": "trc_1" }),
+            json!({ "appId": "app", "traceId": "trc_1", "otelTraceId": "0123456789ABCDEF0123456789ABCDEF" }),
+            json!({ "appId": "app", "traceId": "trc_1", "otelTraceId": "0123456789abcdef" }),
+            json!({ "appId": "app", "traceId": "trc_1", "otelTraceId": "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz" }),
+            json!({ "appId": "app", "traceId": "trc_1", "otelTraceId": 123 }),
+        ] {
+            assert_eq!(AideEpisode::from_value(&malformed), None, "{malformed}");
+        }
     }
 }

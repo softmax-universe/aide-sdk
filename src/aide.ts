@@ -128,6 +128,13 @@ export interface AideSensorHandle {
   remove(): void
 }
 
+/** The episode the cogent attached to this connection in its `hello` answer. */
+export interface AideEpisode {
+  readonly appId: string
+  readonly traceId: string
+  readonly otelTraceId?: string
+}
+
 /** What a host can show of the link to the cogent. */
 export interface AideConnection {
   /** `connecting` until the relay binds a socket, and again after each loss; `closed` once the lifetime ended. */
@@ -140,6 +147,8 @@ export interface AideConnection {
   readonly workspace?: 'starting' | 'paused' | 'gone'
   /** Why the link is not ready, when it is none of the above: a refused credential, a refused `hello`. */
   readonly error?: AideError
+  /** The episode the cogent attached to this connection in its `hello` answer, if any. */
+  readonly episode?: AideEpisode
 }
 
 /** One message of the thread. Members this client does not know are kept on the object. */
@@ -239,6 +248,7 @@ const subprotocol = 'aide.2'
 /** The methods this side receives that are notifications. Every frame has an id, so the method alone says. */
 const notifications: ReadonlySet<string> = new Set(['chat.message', 'chat.state', 'aide.presence'])
 const namePattern = /^[a-z][a-z0-9_]{0,63}$/
+const otelTraceIdPattern = /^[0-9a-f]{32}$/
 const guideLimitBytes = 32 * 1024
 /** This side's own time limit on a request it made. The outcome is unknown after it. */
 const requestTimeoutMs = 30_000
@@ -258,6 +268,26 @@ const historyPage = 200
 
 const isObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value)
+
+function parseEpisode(value: unknown): AideEpisode | undefined {
+  if (!isObject(value)) return undefined
+  const { appId, traceId, otelTraceId } = value
+  if (typeof appId !== 'string' || !appId.trim()) return undefined
+  if (typeof traceId !== 'string' || !traceId.trim()) return undefined
+  if (otelTraceId !== undefined && otelTraceId !== null) {
+    if (typeof otelTraceId !== 'string' || !otelTraceIdPattern.test(otelTraceId)) return undefined
+    return { appId, traceId, otelTraceId }
+  }
+  return { appId, traceId }
+}
+
+const sameEpisode = (a: AideEpisode | undefined, b: AideEpisode | undefined) =>
+  a === b ||
+  (a !== undefined &&
+    b !== undefined &&
+    a.appId === b.appId &&
+    a.traceId === b.traceId &&
+    a.otelTraceId === b.otelTraceId)
 
 const encoder = new TextEncoder()
 
@@ -916,9 +946,9 @@ class Aide {
 
   private setConnection(patch: { -readonly [K in keyof AideConnection]?: AideConnection[K] }) {
     const next: { -readonly [K in keyof AideConnection]: AideConnection[K] } = { ...this.state, ...patch }
-    for (const key of ['workspace', 'error'] as const) if (next[key] === undefined) delete next[key]
+    for (const key of ['workspace', 'error', 'episode'] as const) if (next[key] === undefined) delete next[key]
     const keys = ['socket', 'present', 'ready', 'workspace', 'error'] as const
-    if (keys.every((key) => next[key] === this.state[key])) return
+    if (keys.every((key) => next[key] === this.state[key]) && sameEpisode(next.episode, this.state.episode)) return
     this.state = next
     for (const listener of [...this.connectionListeners]) {
       try {
@@ -954,6 +984,7 @@ class Aide {
                 ready: false,
                 workspace: undefined,
                 error: undefined,
+                episode: undefined,
               })
               // `hello` is the first frame after the binding; whatever waited for a socket follows it.
               this.greet(bound)
@@ -978,6 +1009,7 @@ class Aide {
           socket: 'connecting',
           present: false,
           ready: false,
+          episode: undefined,
           // The relay closes with 1008 a socket whose credential it does not take. The next try asks for it again.
           error:
             !socket.bound && socket.code === 1008
@@ -996,6 +1028,7 @@ class Aide {
       socket: 'closed',
       present: false,
       ready: false,
+      episode: undefined,
       ...(fatal && !signal.aborted && { error: fatal }),
     })
   }
@@ -1054,22 +1087,25 @@ class Aide {
         if (!current()) return
         if ('result' in reply) {
           socket.hello = undefined
-          this.setConnection({ ready: true, workspace: undefined, error: undefined })
+          if (socket.present === false) return
+          const episode = isObject(reply.result) ? parseEpisode(reply.result.episode) : undefined
+          this.setConnection({ ready: true, workspace: undefined, error: undefined, episode })
           const chat = isObject(reply.result) && isObject(reply.result.chat) ? reply.result.chat : {}
           return this.talk.greeted(chat)
         }
         const { error } = reply
         if (error.kind === 'starting' && ++starting < startingAttempts && Date.now() - startedAt < startingDeadlineMs) {
-          this.setConnection({ ready: false, workspace: 'starting' })
+          this.setConnection({ ready: false, workspace: 'starting', episode: undefined })
           const asked = error.data?.retry_after_ms
           // Presence turning true sends its own `hello`, which replaces this one.
           await pause(Math.max(startingRetryMs, typeof asked === 'number' ? asked : 0), socket.ended)
         } else if (retryable(error) && ++attempt < deliveryAttempts) {
+          this.setConnection({ ready: false, episode: undefined })
           await pause(Math.min(1000 * 2 ** attempt, 15_000), socket.ended)
         } else if (error.kind === 'paused' || error.kind === 'gone') {
-          return this.setConnection({ ready: false, workspace: error.kind })
+          return this.setConnection({ ready: false, workspace: error.kind, episode: undefined })
         } else {
-          return this.setConnection({ ready: false, error })
+          return this.setConnection({ ready: false, error, episode: undefined })
         }
         if (!current()) return
       }
@@ -1083,10 +1119,13 @@ class Aide {
     socket.present = params.present
     // Every word on presence ends every subscription: the cogent left, or the one there now is a new connection.
     for (const name of [...socket.subscriptions.keys()]) this.unsubscribe(socket, name)
-    if (!params.present) return this.setConnection({ present: false, ready: false })
-    this.setConnection({ present: true, workspace: undefined })
+    if (!params.present) {
+      if (!first) socket.hello = undefined
+      return this.setConnection({ present: false, ready: false, episode: undefined })
+    }
     // The relay's first word on presence needs no `hello`: the one sent at the binding is already on its way.
-    if (first) return
+    if (first) return this.setConnection({ present: true, workspace: undefined })
+    this.setConnection({ present: true, ready: false, workspace: undefined, episode: undefined })
     this.greet(socket)
     // After the `hello`, so that a request that waited for the cogent follows it.
     socket.presenceTurn.abort()
@@ -1095,7 +1134,7 @@ class Aide {
 
   private noteRefusal(error: AideError) {
     if (error.kind === 'starting' || error.kind === 'paused' || error.kind === 'gone')
-      this.setConnection({ ready: false, workspace: error.kind })
+      this.setConnection({ ready: false, workspace: error.kind, episode: undefined })
   }
 
   private async ask(method: string, params: object) {
