@@ -73,6 +73,40 @@ bool sameError(const std::optional<AideError>& one, const std::optional<AideErro
 	return one->kind == other->kind && one->message == other->message && one->data == other->data;
 }
 
+bool usableOtelTraceId(const QString& id)
+{
+	if (id.size() != 32) { return false; }
+	for (const QChar ch : id)
+	{
+		const ushort code = ch.unicode();
+		const bool hex = (code >= '0' && code <= '9') || (code >= 'a' && code <= 'f');
+		if (!hex) { return false; }
+	}
+	return true;
+}
+
+std::optional<Episode> parseEpisode(const QJsonValue& value)
+{
+	if (!value.isObject()) { return std::nullopt; }
+	const QJsonObject object = value.toObject();
+	const QJsonValue appIdValue = object.value(QLatin1String("appId"));
+	const QJsonValue traceIdValue = object.value(QLatin1String("traceId"));
+	if (!appIdValue.isString() || !traceIdValue.isString()) { return std::nullopt; }
+	const QString appId = appIdValue.toString();
+	const QString traceId = traceIdValue.toString();
+	if (appId.trimmed().isEmpty() || traceId.trimmed().isEmpty()) { return std::nullopt; }
+	std::optional<QString> otelTraceId;
+	const QJsonValue otelValue = object.value(QLatin1String("otelTraceId"));
+	if (!otelValue.isUndefined() && !otelValue.isNull())
+	{
+		if (!otelValue.isString()) { return std::nullopt; }
+		const QString otel = otelValue.toString();
+		if (!usableOtelTraceId(otel)) { return std::nullopt; }
+		otelTraceId = otel;
+	}
+	return Episode{appId, traceId, otelTraceId};
+}
+
 QString statusOf(const AideConnection& connection, const QString& phase)
 {
 	if (connection.socket == AideConnection::Closed)
@@ -218,14 +252,18 @@ void Aide::Private::changeConnection(const std::function<void(AideConnection&)>&
 	AideConnection next = connection;
 	change(next);
 	next.status = statusOf(next, m_phase);
+	const bool episodeDiff = next.episode != connection.episode;
 	if (next.socket == connection.socket && next.present == connection.present && next.ready == connection.ready
 		&& next.workspace == connection.workspace && next.status == connection.status
-		&& sameError(next.error, connection.error))
+		&& sameError(next.error, connection.error) && !episodeDiff)
 	{
 		return;
 	}
 	connection = next;
+	const std::optional<Episode> nextEpisode = connection.episode;
+	QPointer<Aide> guard(q);
 	emit q->connectionChanged(connection);
+	if (episodeDiff && guard && connection.episode == nextEpisode) { emit q->episodeChanged(connection.episode); }
 }
 
 void Aide::Private::report(const QString& kind, const QString& message)
@@ -284,6 +322,7 @@ void Aide::Private::drop(const QString& why, const std::optional<AideError>& err
 		next.ready = false;
 		next.workspace.clear();
 		next.error = error;
+		next.episode.reset();
 	});
 	m_retry.start(m_delay);
 	m_delay = qMin(m_delay * 2, LastRetryMs);
@@ -460,6 +499,7 @@ void Aide::Private::received(const QString& text)
 			next.ready = false;
 			next.workspace.clear();
 			next.error.reset();
+			next.episode.reset();
 		});
 		// `hello` is the first frame after the binding; whatever waited for a connection follows it.
 		greet(AtBinding);
@@ -538,6 +578,7 @@ void Aide::Private::noteRefusal(const AideError& error)
 		changeConnection([&error](AideConnection& next) {
 			next.ready = false;
 			next.workspace = error.kind;
+			next.episode.reset();
 		});
 	}
 }
@@ -630,12 +671,16 @@ void Aide::Private::sendHello(int run, const QJsonObject& body)
 		if (!error)
 		{
 			m_hello.answered = true;
-			changeConnection([](AideConnection& next) {
+			if (m_present == Away) { return; }
+			const QJsonObject bodyResult = result.toObject();
+			const std::optional<Episode> episode = parseEpisode(bodyResult.value(QLatin1String("episode")));
+			changeConnection([&episode](AideConnection& next) {
 				next.ready = true;
 				next.workspace.clear();
 				next.error.reset();
+				next.episode = episode;
 			});
-			chat->d->greeted(result.toObject().value(QLatin1String("chat")).toObject());
+			chat->d->greeted(bodyResult.value(QLatin1String("chat")).toObject());
 			return;
 		}
 		int wait = -1;
@@ -646,7 +691,14 @@ void Aide::Private::sendHello(int run, const QJsonObject& body)
 			// Presence turning true sends its own `hello`, which replaces this one.
 			wait = startingDelayMs(*error);
 		}
-		else if (retryable(*error) && ++m_hello.attempts < DeliveryAttempts) { wait = backoffMs(m_hello.attempts); }
+		else if (retryable(*error) && ++m_hello.attempts < DeliveryAttempts)
+		{
+			changeConnection([](AideConnection& next) {
+				next.ready = false;
+				next.episode.reset();
+			});
+			wait = backoffMs(m_hello.attempts);
+		}
 		else if (error->kind == QLatin1String("paused") || error->kind == QLatin1String("gone")) { noteRefusal(*error); }
 		else
 		{
@@ -654,6 +706,7 @@ void Aide::Private::sendHello(int run, const QJsonObject& body)
 			changeConnection([&refusal](AideConnection& next) {
 				next.ready = false;
 				next.error = refusal;
+				next.episode.reset();
 			});
 		}
 		if (wait >= 0)
@@ -678,18 +731,35 @@ void Aide::Private::notified(const QString& method, const QJsonObject& params)
 	{
 		// The cogent leaving ends every subscription.
 		m_subscriptions.clear();
+		if (!first)
+		{
+			++m_hello.run;
+			m_hello.id.clear();
+			m_hello.text.clear();
+			m_hello.answered = false;
+		}
 		changeConnection([](AideConnection& next) {
 			next.present = false;
 			next.ready = false;
+			next.episode.reset();
+		});
+		return;
+	}
+	// The relay's first word on presence needs no `hello`: the one sent at the binding is already on its way.
+	if (first)
+	{
+		changeConnection([](AideConnection& next) {
+			next.present = true;
+			next.workspace.clear();
 		});
 		return;
 	}
 	changeConnection([](AideConnection& next) {
 		next.present = true;
+		next.ready = false;
 		next.workspace.clear();
+		next.episode.reset();
 	});
-	// The relay's first word on presence needs no `hello`: the one sent at the binding is already on its way.
-	if (first) { return; }
 	++m_turns;
 	greet(AtPresence);
 	// After the `hello`, so that a request that waited for the cogent follows it.
@@ -935,6 +1005,8 @@ Aide::Aide(const AideOptions& options, QObject* parent) :
 	d(new Private(this, options))
 {
 	qRegisterMetaType<softmax::aide::AideError>();
+	qRegisterMetaType<softmax::aide::Episode>();
+	qRegisterMetaType<std::optional<softmax::aide::Episode>>();
 	qRegisterMetaType<softmax::aide::AideConnection>();
 	qRegisterMetaType<softmax::aide::AideMessage>();
 	qRegisterMetaType<softmax::aide::AideChatState>();
@@ -951,6 +1023,7 @@ void Aide::open() { d->open(); }
 void Aide::close() { d->close(); }
 void Aide::reconnect() { d->reconnect(); }
 const AideConnection& Aide::connection() const { return d->connection; }
+const std::optional<Episode>& Aide::episode() const { return d->connection.episode; }
 AideChat* Aide::chat() const { return d->chat; }
 
 bool Aide::addActuator(const AideActuator& actuator)

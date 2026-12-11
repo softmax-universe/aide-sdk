@@ -155,6 +155,75 @@ const steps = {
     const told = await link(value => value.chat.error === 'inference_unavailable', 'the chat to show the error')
     check(told.chat.until === '2026-12-05T00:00:00Z' && told.chat.busy === false, `the chat shows ${show(told.chat)}`)
   },
+  async hello_result_episode() {
+    // Omitted episode (0.6.0 backwards compatibility).
+    const initial = await link(value => value.ready && value.episode === null, 'initial hello without episode')
+    check(initial.episode === null, `expected null episode, got ${show(initial.episode)}`)
+
+    // Valid episode with otelTraceId (and ignored unknown field).
+    const withOtel = {
+      appId: 'light-vs-dark',
+      traceId: 'trc_nim_1',
+      otelTraceId: '0123456789abcdef0123456789abcdef',
+    }
+    peer.setHelloEpisode({ ...withOtel, extra: 42 })
+    mark = peer.mark()
+    peer.replaceCogent()
+    await peer.hello({ from: mark })
+    const seenFull = await link(value => isDeepStrictEqual(value.episode, withOtel), 'episode with otelTraceId')
+    check(seenFull.ready, 'link should be ready')
+
+    // Valid episode without otelTraceId.
+    const withoutOtel = { appId: 'light-vs-dark', traceId: 'trc_nim_2' }
+    peer.setHelloEpisode(withoutOtel)
+    mark = peer.mark()
+    peer.replaceCogent()
+    await peer.hello({ from: mark })
+    await link(value => isDeepStrictEqual(value.episode, withoutOtel), 'episode without otelTraceId')
+
+    // Valid episode with otelTraceId: null.
+    peer.setHelloEpisode({ appId: 'light-vs-dark', traceId: 'trc_nim_3', otelTraceId: null })
+    mark = peer.mark()
+    peer.replaceCogent()
+    await peer.hello({ from: mark })
+    await link(value => isDeepStrictEqual(value.episode, { appId: 'light-vs-dark', traceId: 'trc_nim_3' }), 'episode with null otelTraceId')
+
+    // Malformed episodes are ignored without breaking hello.
+    for (const bad of [
+      'string',
+      null,
+      { appId: '', traceId: 'trc_bad' },
+      { appId: 'light-vs-dark', traceId: '   ' },
+      { appId: 'light-vs-dark', traceId: 'trc_bad', otelTraceId: '0123456789ABCDEF0123456789ABCDEF' },
+      { appId: 'light-vs-dark', traceId: 'trc_bad', otelTraceId: 'short' },
+      { appId: 'light-vs-dark', traceId: 'trc_bad', otelTraceId: 123 },
+    ]) {
+      peer.setHelloEpisode(bad)
+      mark = peer.mark()
+      peer.replaceCogent()
+      await peer.hello({ from: mark })
+      await link(value => value.ready && value.episode === null, `malformed episode ${show(bad)} ignored`)
+    }
+
+    // Restored episode is cleared on presence false and on disconnect/reconnect without episode.
+    peer.setHelloEpisode(withOtel)
+    mark = peer.mark()
+    peer.replaceCogent()
+    await peer.hello({ from: mark })
+    await link(value => isDeepStrictEqual(value.episode, withOtel), 'episode restored')
+
+    peer.setPresent(false)
+    await link(value => !value.present && value.episode === null, 'episode cleared on presence false')
+    peer.setPresent(true)
+    await link(value => value.ready && isDeepStrictEqual(value.episode, withOtel), 'episode restored on presence true')
+
+    peer.setHelloEpisode(undefined)
+    mark = peer.mark()
+    peer.closeApp()
+    await peer.bound({ timeoutMs: 15_000 })
+    await peer.hello({ from: mark })
+    await link(value => value.ready && value.episode === null, 'episode cleared on reconnect without episode')
+  },
 }
 
 const report = { ok: true, steps: [] }

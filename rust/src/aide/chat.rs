@@ -482,6 +482,7 @@ mod tests {
             ready: false,
             workspace: None,
             error: None,
+            episode: None,
         });
         let (listener, events) = mpsc::unbounded_channel();
         let shared = Arc::new(Shared {

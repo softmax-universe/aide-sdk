@@ -16,8 +16,8 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use softmax_aide::Endpoints;
 use softmax_aide::aide::{
-    self, Actuator, Aide, AideError, App, ChatEvent, Connection, Coworld, Options, Role, Sensor,
-    Socket,
+    self, Actuator, Aide, AideEpisode, AideError, App, ChatEvent, Connection, Coworld, Options,
+    Role, Sensor, Socket,
 };
 use tokio::sync::mpsc::UnboundedReceiver;
 
@@ -373,7 +373,8 @@ async fn two_apps_on_one_thread_and_what_the_script_does_not_reach() {
             present: true,
             ready: true,
             workspace: None,
-            error: None
+            error: None,
+            episode: None,
         }
     );
     assert_eq!(
@@ -481,4 +482,240 @@ async fn two_apps_on_one_thread_and_what_the_script_does_not_reach() {
     assert_eq!(first_hello["app"], json!({ "id": "aide_rust_test" }));
     assert!(first_hello.get("coworld").is_none() && first_hello.get("guide").is_none());
     assert_eq!(report["connections"][0]["token"], "any-credential");
+}
+
+#[tokio::test]
+#[allow(clippy::result_large_err)]
+async fn hello_result_episode_lifecycle_and_validation() {
+    use futures_util::{SinkExt, StreamExt};
+    use std::sync::Mutex;
+    use tokio::net::TcpListener;
+    use tokio::sync::mpsc;
+    use tokio_tungstenite::tungstenite::http::HeaderValue;
+    use tokio_tungstenite::tungstenite::http::header::SEC_WEBSOCKET_PROTOCOL;
+    use tokio_tungstenite::tungstenite::{Message as WsMessage, Utf8Bytes};
+
+    enum Action {
+        SetEpisode(Option<Value>),
+        Presence(bool),
+        CloseSocket,
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let next_episode = Arc::new(Mutex::new(Some(json!({
+        "appId": "light-vs-dark",
+        "traceId": "trc_rust_1",
+        "otelTraceId": "0123456789abcdef0123456789abcdef"
+    }))));
+    let (action_tx, mut action_rx) = mpsc::unbounded_channel::<Action>();
+
+    let ep_state = Arc::clone(&next_episode);
+    let server = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let mut ws = tokio_tungstenite::accept_hdr_async(
+                stream,
+                |_req: &tokio_tungstenite::tungstenite::handshake::server::Request,
+                 mut resp: tokio_tungstenite::tungstenite::handshake::server::Response| {
+                    resp.headers_mut().insert(
+                        SEC_WEBSOCKET_PROTOCOL,
+                        HeaderValue::from_static("aide.2"),
+                    );
+                    Ok(resp)
+                },
+            )
+            .await
+            .unwrap();
+            // Auth frame
+            let _ = ws.next().await;
+            let binding = json!({
+                "binding": { "frontend_id": "f1", "version": "2", "max_message_bytes": 1048576 }
+            })
+            .to_string();
+            ws.send(WsMessage::Text(Utf8Bytes::from(binding)))
+                .await
+                .unwrap();
+            let presence = json!({
+                "jsonrpc": "2.0",
+                "id": "p0",
+                "method": "aide.presence",
+                "params": { "present": true }
+            })
+            .to_string();
+            ws.send(WsMessage::Text(Utf8Bytes::from(presence)))
+                .await
+                .unwrap();
+
+            loop {
+                tokio::select! {
+                    action = action_rx.recv() => match action {
+                        Some(Action::SetEpisode(ep)) => {
+                            *ep_state.lock().unwrap() = ep;
+                        }
+                        Some(Action::Presence(present)) => {
+                            let frame = json!({
+                                "jsonrpc": "2.0",
+                                "id": "p_next",
+                                "method": "aide.presence",
+                                "params": { "present": present }
+                            })
+                            .to_string();
+                            if ws.send(WsMessage::Text(Utf8Bytes::from(frame))).await.is_err() {
+                                break;
+                            }
+                        }
+                        Some(Action::CloseSocket) => {
+                            let _ = ws.close(None).await;
+                            break;
+                        }
+                        None => return,
+                    },
+                    msg = ws.next() => match msg {
+                        Some(Ok(WsMessage::Text(text))) => {
+                            let frame: Value = serde_json::from_str(&text).unwrap();
+                            let id = frame["id"].clone();
+                            match frame["method"].as_str() {
+                                Some("hello") => {
+                                    let mut result = json!({
+                                        "chat": { "thread": "thread_ep", "last_seq": 0, "busy": false }
+                                    });
+                                    if let Some(ep) = ep_state.lock().unwrap().clone() {
+                                        result["episode"] = ep;
+                                    }
+                                    let reply = json!({ "jsonrpc": "2.0", "id": id, "result": result }).to_string();
+                                    let _ = ws.send(WsMessage::Text(Utf8Bytes::from(reply))).await;
+                                }
+                                Some("chat.history") => {
+                                    let reply = json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "result": { "thread": "thread_ep", "messages": [], "more": false, "busy": false }
+                                    })
+                                    .to_string();
+                                    let _ = ws.send(WsMessage::Text(Utf8Bytes::from(reply))).await;
+                                }
+                                _ => {}
+                            }
+                        }
+                        Some(Ok(WsMessage::Close(_))) | Some(Err(_)) | None => break,
+                        Some(Ok(_)) => {}
+                    }
+                }
+            }
+        }
+    });
+
+    let endpoints = Endpoints {
+        site: format!("http://127.0.0.1:{port}"),
+        api: format!("http://127.0.0.1:{port}/api/observatory"),
+    };
+    let aide = aide::connect(
+        &endpoints,
+        "ws_ep",
+        || Some("token".to_owned()),
+        Options {
+            app: App::new("light_vs_dark"),
+            ..Options::default()
+        },
+    )
+    .unwrap();
+
+    // (a) Valid episode with otelTraceId.
+    let c = connection(&aide, "episode with otelTraceId", |c| {
+        c.ready && c.episode.is_some()
+    })
+    .await;
+    assert_eq!(
+        c.episode,
+        Some(AideEpisode {
+            app_id: "light-vs-dark".into(),
+            trace_id: "trc_rust_1".into(),
+            otel_trace_id: Some("0123456789abcdef0123456789abcdef".into()),
+        })
+    );
+
+    // (b) Valid episode without otelTraceId.
+    action_tx
+        .send(Action::SetEpisode(Some(json!({
+            "appId": "light-vs-dark",
+            "traceId": "trc_rust_2"
+        }))))
+        .unwrap();
+    action_tx.send(Action::Presence(true)).unwrap();
+    let c = connection(&aide, "episode without otelTraceId", |c| {
+        c.episode
+            .as_ref()
+            .is_some_and(|e| e.trace_id == "trc_rust_2")
+    })
+    .await;
+    assert_eq!(
+        c.episode,
+        Some(AideEpisode {
+            app_id: "light-vs-dark".into(),
+            trace_id: "trc_rust_2".into(),
+            otel_trace_id: None,
+        })
+    );
+
+    // (d) Malformed episode safely ignored without failing hello.
+    action_tx
+        .send(Action::SetEpisode(Some(json!({
+            "appId": "light-vs-dark",
+            "traceId": "trc_bad",
+            "otelTraceId": "NOT_VALID_HEX"
+        }))))
+        .unwrap();
+    action_tx.send(Action::Presence(true)).unwrap();
+    let c = connection(&aide, "malformed episode ignored", |c| {
+        c.ready && c.episode.is_none()
+    })
+    .await;
+    assert!(c.ready && c.episode.is_none());
+
+    // Restore valid episode, then test (e) presence loss + disconnect & reconnect with (c) omitted episode.
+    action_tx
+        .send(Action::SetEpisode(Some(json!({
+            "appId": "light-vs-dark",
+            "traceId": "trc_rust_3"
+        }))))
+        .unwrap();
+    action_tx.send(Action::Presence(true)).unwrap();
+    let _ = connection(&aide, "episode restored", |c| {
+        c.episode
+            .as_ref()
+            .is_some_and(|e| e.trace_id == "trc_rust_3")
+    })
+    .await;
+
+    action_tx.send(Action::Presence(false)).unwrap();
+    let c = connection(&aide, "episode cleared on presence false", |c| {
+        !c.present && c.episode.is_none()
+    })
+    .await;
+    assert!(c.episode.is_none());
+
+    action_tx.send(Action::Presence(true)).unwrap();
+    let _ = connection(&aide, "episode restored after presence true", |c| {
+        c.ready && c.episode.is_some()
+    })
+    .await;
+
+    // Disconnect and reconnect with omitted episode (0.6.0 backwards compatibility).
+    action_tx.send(Action::SetEpisode(None)).unwrap();
+    action_tx.send(Action::CloseSocket).unwrap();
+    let c = connection(&aide, "episode cleared on disconnect", |c| {
+        c.socket == Socket::Connecting && c.episode.is_none()
+    })
+    .await;
+    assert!(c.episode.is_none());
+    aide.reconnect();
+    let c = connection(&aide, "ready without episode after reconnect", |c| {
+        c.socket == Socket::Bound && c.ready
+    })
+    .await;
+    assert_eq!(c.episode, None);
+
+    drop(action_tx);
+    aide.close().await;
+    server.abort();
 }

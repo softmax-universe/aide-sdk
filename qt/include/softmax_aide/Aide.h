@@ -137,6 +137,21 @@ struct AideSensor
 	QJsonObject value; // A JSON Schema of what it reports, or empty.
 };
 
+// The episode the cogent attached to this connection in its `hello` answer.
+struct Episode
+{
+	QString appId;
+	QString traceId;
+	std::optional<QString> otelTraceId;
+
+	bool operator==(const Episode& other) const
+	{
+		return appId == other.appId && traceId == other.traceId && otelTraceId == other.otelTraceId;
+	}
+	bool operator!=(const Episode& other) const { return !(*this == other); }
+};
+using AideEpisode = Episode;
+
 // What a host can show of the link to the cogent.
 struct AideConnection
 {
@@ -155,6 +170,8 @@ struct AideConnection
 	// Why the link is not ready, when it is none of those: a refused
 	// credential, an account without a workspace, a `hello` refused for good.
 	std::optional<AideError> error;
+	// The episode the cogent attached to this connection in its `hello` answer, if any.
+	std::optional<Episode> episode;
 	// Where the link is, in words for the person.
 	QString status;
 };
@@ -277,6 +294,7 @@ public:
 	void reconnect();
 
 	const AideConnection& connection() const;
+	const std::optional<Episode>& episode() const;
 	AideChat* chat() const;
 
 	// Adds to the registration, or takes out of it. After the connection is
@@ -300,6 +318,7 @@ public:
 
 signals:
 	void connectionChanged(const softmax::aide::AideConnection& connection);
+	void episodeChanged(const std::optional<softmax::aide::Episode>& episode);
 	// Something went wrong where the protocol has no answer to carry it: a
 	// state sensor's `read` threw, or a reading or an event was too large for
 	// one frame and was not sent.
@@ -314,6 +333,8 @@ private:
 } // namespace softmax::aide
 
 Q_DECLARE_METATYPE(softmax::aide::AideError)
+Q_DECLARE_METATYPE(softmax::aide::Episode)
+Q_DECLARE_METATYPE(std::optional<softmax::aide::Episode>)
 Q_DECLARE_METATYPE(softmax::aide::AideConnection)
 Q_DECLARE_METATYPE(softmax::aide::AideMessage)
 Q_DECLARE_METATYPE(softmax::aide::AideChatState)

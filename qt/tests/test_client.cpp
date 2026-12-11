@@ -119,6 +119,10 @@ int main(int argc, char** argv)
 	AideChat* chat = aide.chat();
 	QList<AideError> errors;
 	QObject::connect(&aide, &Aide::errorOccurred, [&errors](const AideError& error) { errors.append(error); });
+	QList<std::optional<Episode>> episodeEvents;
+	QObject::connect(&aide, &Aide::episodeChanged, [&episodeEvents](const std::optional<Episode>& episode) {
+		episodeEvents.append(episode);
+	});
 	const auto status = [&aide] { return aide.connection().status; };
 	const auto ready = [&aide] { return aide.connection().ready; };
 
@@ -241,12 +245,78 @@ int main(int argc, char** argv)
 	idle(200);
 	CHECK(chat->messages().size() == 1 && peer.call("state").toObject().value("effects").toInt() == 1);
 
+	// Optional hello.result.episode: omitted (0.6.0), with/without otelTraceId, malformed ignored, and cleared on disconnect/reconnect.
+	CHECK(!aide.episode().has_value() && !aide.connection().episode.has_value());
+	CHECK(episodeEvents.isEmpty());
+
+	const Episode withOtel{QStringLiteral("light-vs-dark"), QStringLiteral("trc_qt_1"),
+		QStringLiteral("0123456789abcdef0123456789abcdef")};
+	peer.call("setHelloEpisode", {QJsonObject{{"appId", withOtel.appId}, {"traceId", withOtel.traceId},
+		{"otelTraceId", *withOtel.otelTraceId}, {"extra", true}}});
+	peer.call("replaceCogent");
+	settle([&aide, &withOtel] { return aide.episode() == withOtel; }, status);
+	CHECK(aide.connection().episode == withOtel);
+	CHECK(episodeEvents.size() == 1 && episodeEvents.last() == withOtel);
+
+	// Valid episode without otelTraceId.
+	const Episode withoutOtel{QStringLiteral("light-vs-dark"), QStringLiteral("trc_qt_2"), std::nullopt};
+	peer.call("setHelloEpisode", {QJsonObject{{"appId", withoutOtel.appId}, {"traceId", withoutOtel.traceId}}});
+	peer.call("replaceCogent");
+	settle([&aide, &withoutOtel] { return aide.episode() == withoutOtel; }, status);
+	CHECK(aide.connection().episode == withoutOtel && !aide.episode()->otelTraceId.has_value());
+
+	// Valid episode with null otelTraceId.
+	const Episode nullOtel{QStringLiteral("light-vs-dark"), QStringLiteral("trc_qt_3"), std::nullopt};
+	peer.call("setHelloEpisode", {QJsonObject{{"appId", nullOtel.appId}, {"traceId", nullOtel.traceId}, {"otelTraceId", QJsonValue::Null}}});
+	peer.call("replaceCogent");
+	settle([&aide, &nullOtel] { return aide.episode() == nullOtel; }, status);
+	CHECK(!aide.episode()->otelTraceId.has_value());
+
+	// Malformed episodes are ignored without breaking hello.
+	const QList<QJsonValue> malformedEpisodes{
+		QJsonValue(QStringLiteral("string")),
+		QJsonValue::Null,
+		QJsonObject{{"appId", ""}, {"traceId", "trc_bad"}},
+		QJsonObject{{"appId", "light-vs-dark"}, {"traceId", "   "}},
+		QJsonObject{{"appId", "light-vs-dark"}, {"traceId", "trc_bad"}, {"otelTraceId", "0123456789ABCDEF0123456789ABCDEF"}},
+		QJsonObject{{"appId", "light-vs-dark"}, {"traceId", "trc_bad"}, {"otelTraceId", "short"}},
+		QJsonObject{{"appId", "light-vs-dark"}, {"traceId", "trc_bad"}, {"otelTraceId", 123}},
+	};
+	for (const QJsonValue& bad : malformedEpisodes)
+	{
+		const int hellosBefore = peer.sent("hello").size();
+		peer.call("setHelloEpisode", {bad});
+		peer.call("replaceCogent");
+		settle([&peer, hellosBefore] { return peer.sent("hello").size() > hellosBefore; }, status);
+		settle([&aide] { return aide.connection().ready && !aide.episode().has_value(); }, status);
+		CHECK(!aide.connection().episode.has_value());
+	}
+
+	// Restored episode is cleared on presence loss and on disconnect/reconnect without episode.
+	peer.call("setHelloEpisode", {QJsonObject{{"appId", withOtel.appId}, {"traceId", withOtel.traceId},
+		{"otelTraceId", *withOtel.otelTraceId}}});
+	peer.call("replaceCogent");
+	settle([&aide, &withOtel] { return aide.episode() == withOtel; }, status);
+	peer.call("setPresent", {false});
+	settle([&aide] { return !aide.connection().present && !aide.episode().has_value(); }, status);
+	peer.call("setPresent", {true});
+	settle([&aide, &withOtel] { return aide.connection().ready && aide.episode() == withOtel; }, status);
+
+	const int connectionsBefore = peer.call("connections").toArray().size();
+	peer.call("setHelloEpisode");
+	peer.call("closeApp");
+	settle([&aide] { return aide.connection().socket == AideConnection::Connecting && !aide.episode().has_value(); }, status);
+	aide.reconnect();
+	settle([&peer, connectionsBefore] { return peer.call("connections").toArray().size() > connectionsBefore; }, status);
+	settle(ready, status);
+	CHECK(!aide.episode().has_value() && !aide.connection().episode.has_value());
+
 	// `close` ends the link for good.
 	aide.close();
 	CHECK(aide.connection().socket == AideConnection::Closed && !aide.connection().ready);
-	settle([&peer] { return !peer.call("connections").toArray().first().toObject().value("closeCode").isNull(); });
+	settle([&peer] { return !peer.call("connections").toArray().last().toObject().value("closeCode").isNull(); });
 	idle(300);
-	CHECK(peer.call("connections").toArray().size() == 1);
+	CHECK(peer.call("connections").toArray().size() == connectionsBefore + 1);
 	CHECK(errors.size() == 1);
 
 	std::puts("PASS client: a changed registration, kept and ended subscriptions, unwatched events, a late pull, "

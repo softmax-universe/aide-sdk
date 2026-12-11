@@ -8,7 +8,7 @@
 ##
 ## Needs Node 24 and `npm ci` at the repository root. It needs no network.
 
-import std/[json, monotimes, os, osproc, posix, streams, strutils, tables, times]
+import std/[json, monotimes, options, os, osproc, posix, streams, strutils, tables, times]
 import softmax_aide
 import test_app
 
@@ -64,13 +64,23 @@ discard link.sensor("link_seen", "The link as this app has it.",
       connection = link.connection
       chat = link.chat
       pending = newJArray()
+      episode =
+        if connection.episode.isSome:
+          let ep = connection.episode.get
+          var node = %*{"appId": ep.appId, "traceId": ep.traceId}
+          if ep.otelTraceId.isSome:
+            node["otelTraceId"] = %ep.otelTraceId.get
+          node
+        else:
+          newJNull()
     for message in link.pending:
       pending.add %message.text
     proc orNull(text: string): JsonNode =
       if text.len > 0: %text else: newJNull()
     %*{"socket": $connection.socket, "present": connection.present,
       "ready": connection.ready, "workspace": connection.workspace.orNull,
-      "error": connection.error.kind.orNull, "status": link.status,
+      "error": connection.error.kind.orNull, "episode": episode,
+      "status": link.status,
       "chat": {"busy": chat.busy, "error": chat.error.kind.orNull,
         "until": chat.error.data{"until"}.getStr.orNull},
       "pending": pending, "failed": failed}))

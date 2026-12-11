@@ -64,6 +64,7 @@ export async function startCogentPeer(options = {}) {
   } = options
   let present = options.present ?? !scripted
   let absentAs = 'starting'
+  let helloEpisode = options.helloEpisode
   const startedAt = performance.now()
   const now = () => Math.round(performance.now() - startedAt)
 
@@ -151,7 +152,12 @@ export async function startCogentPeer(options = {}) {
       case 'hello':
         if (typeof params.app?.id !== 'string') return refuse('invalid', 'A hello needs app.id.')
         connection.hello = params
-        return finish({ result: { chat: { thread: thread.id, last_seq: thread.messages.length, busy: thread.busy } } })
+        return finish({
+          result: {
+            chat: { thread: thread.id, last_seq: thread.messages.length, busy: thread.busy },
+            ...(helloEpisode !== undefined && { episode: helloEpisode }),
+          },
+        })
       case 'chat.send': {
         if (receipts.has(id)) return finish({ result: receipts.get(id) })
         if (typeof params.text !== 'string') return refuse('invalid', 'A chat.send needs text.')
@@ -367,6 +373,10 @@ export async function startCogentPeer(options = {}) {
       const connection = current()
       if (!connection) throw new Error('No app is bound.')
       closeWith(connection, code)
+    },
+    /** Sets the optional `episode` member sent in future `hello` answers. Call with no arguments to omit it. */
+    setHelloEpisode(value) {
+      helloEpisode = value
     },
     /** The relay refuses the app's next frame (of `method`, when given), though the cogent is there. */
     refuseNext: (kind = 'starting', { method, retryAfterMs = 2000 } = {}) => void refusals.push({ kind, method, retryAfterMs }),

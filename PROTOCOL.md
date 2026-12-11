@@ -171,11 +171,23 @@ does not take.
 Result:
 
 ```json
-{ "chat": { "thread": "<id>", "last_seq": 41, "busy": false } }
+{
+  "chat": { "thread": "<id>", "last_seq": 41, "busy": false },
+  "episode": {
+    "appId": "lmms",
+    "traceId": "trc_...",
+    "otelTraceId": "0123456789abcdef0123456789abcdef"
+  }
+}
 ```
 
 `chat.thread` is the conversation this connection is in, `last_seq` the sequence number of its newest message (0
 when it has none), and `busy` whether the cogent is working on a message in it.
+
+`episode` is optional, and may be left out when the cogent does not bind the connection to an episode. `appId` and
+`traceId` are non-empty strings identifying the episode; `otelTraceId` is an optional 32-character lowercase hex W3C
+Trace ID. `episode` is additive: `0.6.0` peers ignore it, and clients ignore a missing or malformed `episode` without
+failing `hello`.
 
 After every `hello` the cogent sends `subscribe` again for each sensor it wants. The app drops all subscriptions
 when it sends a `hello` because the relay announced the cogent, and keeps them, for the sensors still registered, when it sends

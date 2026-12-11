@@ -57,7 +57,7 @@ try {
   writeFileSync(join(scratch, 'consumer.ts'), `
 import {
   connectAide, AideError, AideWorkspaceClient,
-  type Aide, type AideConnection, type AideMessage, type AideWebSocketFactory, type PendingStorage,
+  type Aide, type AideConnection, type AideEpisode, type AideMessage, type AideWebSocketFactory, type PendingStorage,
 } from '@softmax-universe/aide'
 declare const storage: PendingStorage
 const lifetime = new AbortController()
@@ -94,6 +94,7 @@ connectAide({ prepareUrl: () => '', credential: () => '', app: {}, signal: lifet
 // @ts-expect-error A connection has a credential.
 connectAide({ prepareUrl: () => '', app: { id: 'consumer' }, signal: lifetime.signal })
 const shown: AideConnection['socket'] = aide.connection.socket
+const episode: AideEpisode | undefined = aide.connection.episode
 const texts: string[] = aide.chat.messages.map((message: AideMessage) => message.text)
 const sent: Promise<{ thread: string; seq: number }> = aide.chat.send('Hello', { screen: 'mixer' })
 const stopped: Promise<boolean> = aide.chat.cancel()
@@ -101,7 +102,7 @@ const more: Promise<boolean> = aide.chat.earlier()
 const viaWorkspace: Aide = new AideWorkspaceClient({ baseUrl: '/api' }).connect('workspace', 'https://site.example', {
   credential: () => 'a credential', app: { id: 'consumer' }, signal: lifetime.signal,
 })
-void shown; void texts; void sent; void stopped; void more; void viaWorkspace
+void shown; void episode; void texts; void sent; void stopped; void more; void viaWorkspace
 `)
   execFileSync(new URL('../../node_modules/.bin/tsc', import.meta.url).pathname, [
     '--noEmit', '--strict', '--lib', 'ES2023', '--types', 'node', '--target', 'ES2022',
@@ -277,6 +278,109 @@ void shown; void texts; void sent; void stopped; void more; void viaWorkspace
       assert.equal(aide.connection.workspace, refusal)
       assert.equal(aide.connection.ready, false)
     }
+  }
+
+  // Optional hello.result.episode: valid with/without otelTraceId, omitted (0.6.0), malformed ignored, and cleared on disconnect/reconnect.
+  stage = 'checking hello.result.episode'
+  {
+    const withOtel = {
+      appId: 'light-vs-dark',
+      traceId: 'trc_ep_1',
+      otelTraceId: '0123456789abcdef0123456789abcdef',
+    }
+    const { peer, aide } = await scene(sdk, { helloEpisode: { ...withOtel, extra: 'ignored' } })
+    const seen = []
+    aide.onConnection(connection => seen.push(connection))
+    await peer.hello()
+    await peer.until(() => aide.connection.ready && aide.connection.episode?.traceId === 'trc_ep_1', { what: 'episode with otelTraceId' })
+    assert.deepEqual(aide.connection.episode, withOtel)
+
+    // Repeat hello with the same episode does not emit a duplicate connection update.
+    const countBefore = seen.length
+    let mark = peer.mark()
+    const temp = aide.sensor({ name: 'ep_probe', description: 'Probes episode.', pull: { read: () => 1 } })
+    await peer.hello({ from: mark })
+    await peer.act('echo', { ok: true })
+    assert.equal(seen.length, countBefore)
+    assert.deepEqual(aide.connection.episode, withOtel)
+
+    // Valid episode without otelTraceId.
+    peer.setHelloEpisode({ appId: 'light-vs-dark', traceId: 'trc_ep_2' })
+    mark = peer.mark()
+    temp.remove()
+    await peer.hello({ from: mark })
+    await peer.until(() => aide.connection.episode?.traceId === 'trc_ep_2', { what: 'episode without otelTraceId' })
+    assert.deepEqual(aide.connection.episode, { appId: 'light-vs-dark', traceId: 'trc_ep_2' })
+    assert.equal('otelTraceId' in aide.connection.episode, false)
+
+    // Cogent replacement clears previous episode before the replacement hello completes.
+    const replaceIdx = seen.length
+    peer.setHelloEpisode({ appId: 'light-vs-dark', traceId: 'trc_ep_2b' })
+    mark = peer.mark()
+    peer.replaceCogent()
+    await peer.hello({ from: mark })
+    await peer.until(() => aide.connection.ready && aide.connection.episode?.traceId === 'trc_ep_2b', { what: 'episode after cogent replacement' })
+    assert(
+      seen.slice(replaceIdx).some(connection => connection.present && !connection.ready && connection.episode === undefined),
+      'cogent replacement cleared stale episode before new hello answered'
+    )
+
+    // Retryable hello failure clears episode during retry, then restores it when retry succeeds.
+    const retryIdx = seen.length
+    peer.refuseNext('unavailable', { method: 'hello' })
+    mark = peer.mark()
+    const temp2 = aide.sensor({ name: 'ep_retry', description: 'Triggers hello retry.', pull: { read: () => 2 } })
+    await peer.waitFor((frame, entry) => frame.method === 'hello' && entry.refused === 'unavailable', { from: mark })
+    await peer.until(() => !aide.connection.ready && aide.connection.episode === undefined, { what: 'episode cleared on retryable hello failure' })
+    await peer.until(() => aide.connection.ready && aide.connection.episode?.traceId === 'trc_ep_2b', { what: 'episode restored after hello retry', timeoutMs: 10_000 })
+    assert(seen.slice(retryIdx).some(connection => !connection.ready && connection.episode === undefined))
+    temp2.remove()
+    await peer.hello({ from: peer.mark() })
+
+    // Malformed episodes are ignored without breaking hello.
+    const malformedCases = [
+      'not-an-object',
+      ['array'],
+      null,
+      { appId: '', traceId: 'trc_bad' },
+      { appId: '   ', traceId: 'trc_bad' },
+      { appId: 'light-vs-dark', traceId: '' },
+      { appId: 'light-vs-dark', traceId: 'trc_bad', otelTraceId: '0123456789ABCDEF0123456789ABCDEF' },
+      { appId: 'light-vs-dark', traceId: 'trc_bad', otelTraceId: '0123456789abcdef' },
+      { appId: 'light-vs-dark', traceId: 'trc_bad', otelTraceId: 'zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz' },
+      { appId: 'light-vs-dark', traceId: 'trc_bad', otelTraceId: 123 },
+    ]
+    for (const [index, bad] of malformedCases.entries()) {
+      peer.setHelloEpisode(bad)
+      mark = peer.mark()
+      peer.replaceCogent()
+      await peer.hello({ from: mark })
+      await peer.until(() => aide.connection.ready && aide.connection.episode === undefined, { what: `malformed episode ${index} ignored` })
+      assert.equal('episode' in aide.connection, false)
+    }
+    assert.deepEqual(await aide.chat.send('Still works'), { thread: 'thread_test', seq: 1 })
+
+    // Re-establish episode, then verify presence loss clears it and reconnect without episode stays cleared.
+    peer.setHelloEpisode(withOtel)
+    mark = peer.mark()
+    peer.replaceCogent()
+    await peer.hello({ from: mark })
+    await peer.until(() => aide.connection.episode?.traceId === 'trc_ep_1', { what: 'episode restored before disconnect' })
+    peer.setPresent(false)
+    await peer.until(() => !aide.connection.present && aide.connection.episode === undefined, { what: 'episode cleared on presence false' })
+    assert.equal('episode' in aide.connection, false)
+
+    peer.setPresent(true)
+    await peer.until(() => aide.connection.ready && aide.connection.episode?.traceId === 'trc_ep_1', { what: 'episode restored on presence true' })
+    peer.setHelloEpisode(undefined)
+    mark = peer.mark()
+    const beforeDrop = seen.length
+    peer.closeApp()
+    await peer.bound({ timeoutMs: 15_000 })
+    await peer.hello({ from: mark })
+    await peer.until(() => aide.connection.ready && aide.connection.episode === undefined, { what: 'episode cleared after reconnect without episode' })
+    assert(seen.slice(beforeDrop).some(connection => connection.socket === 'connecting' && connection.episode === undefined), 'episode cleared while reconnecting')
+    assert.equal('episode' in aide.connection, false)
   }
 
   // The peer itself: a first frame that is not the credential, or none in time, closes the socket with 1008.
