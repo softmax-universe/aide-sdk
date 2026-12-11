@@ -181,19 +181,28 @@ const steps = {
     await peer.hello({ from: mark })
     await link(value => isDeepStrictEqual(value.episode, withoutOtel), 'episode without otelTraceId')
 
-    // Valid episode with otelTraceId: null.
-    peer.setHelloEpisode({ appId: 'light-vs-dark', traceId: 'trc_nim_3', otelTraceId: null })
+    // Valid episode with otelTraceId: null and non-White_Space U+FEFF.
+    peer.setHelloEpisode({ appId: 'light\ufeffdark', traceId: 'trc_nim_3', otelTraceId: null })
     mark = peer.mark()
     peer.replaceCogent()
     await peer.hello({ from: mark })
-    await link(value => isDeepStrictEqual(value.episode, { appId: 'light-vs-dark', traceId: 'trc_nim_3' }), 'episode with null otelTraceId')
+    await link(value => isDeepStrictEqual(value.episode, { appId: 'light\ufeffdark', traceId: 'trc_nim_3' }), 'episode with null otelTraceId')
 
     // Malformed episodes are ignored without breaking hello.
     for (const bad of [
       'string',
       null,
       { appId: '', traceId: 'trc_bad' },
+      { appId: ' light-vs-dark', traceId: 'trc_bad' },
+      { appId: 'light vs dark', traceId: 'trc_bad' },
+      { appId: 'light-vs-dark\n', traceId: 'trc_bad' },
+      { appId: 'light-vs-dark\u007f', traceId: 'trc_bad' },
+      { appId: 'light\u00a0dark', traceId: 'trc_bad' },
       { appId: 'light-vs-dark', traceId: '   ' },
+      { appId: 'light-vs-dark', traceId: 'trc_bad ' },
+      { appId: 'light-vs-dark', traceId: 'trc bad' },
+      { appId: 'light-vs-dark', traceId: 'trc\tbad' },
+      { appId: 'light-vs-dark', traceId: 'trc_bad', otelTraceId: '00000000000000000000000000000000' },
       { appId: 'light-vs-dark', traceId: 'trc_bad', otelTraceId: '0123456789ABCDEF0123456789ABCDEF' },
       { appId: 'light-vs-dark', traceId: 'trc_bad', otelTraceId: 'short' },
       { appId: 'light-vs-dark', traceId: 'trc_bad', otelTraceId: 123 },

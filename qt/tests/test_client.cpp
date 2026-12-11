@@ -265,8 +265,9 @@ int main(int argc, char** argv)
 	settle([&aide, &withoutOtel] { return aide.episode() == withoutOtel; }, status);
 	CHECK(aide.connection().episode == withoutOtel && !aide.episode()->otelTraceId.has_value());
 
-	// Valid episode with null otelTraceId.
-	const Episode nullOtel{QStringLiteral("light-vs-dark"), QStringLiteral("trc_qt_3"), std::nullopt};
+	// Valid episode with null otelTraceId and non-White_Space U+FEFF.
+	const Episode nullOtel{QStringLiteral("light") + QChar(0xfeff) + QStringLiteral("dark"),
+		QStringLiteral("trc_qt_3"), std::nullopt};
 	peer.call("setHelloEpisode", {QJsonObject{{"appId", nullOtel.appId}, {"traceId", nullOtel.traceId}, {"otelTraceId", QJsonValue::Null}}});
 	peer.call("replaceCogent");
 	settle([&aide, &nullOtel] { return aide.episode() == nullOtel; }, status);
@@ -277,7 +278,16 @@ int main(int argc, char** argv)
 		QJsonValue(QStringLiteral("string")),
 		QJsonValue::Null,
 		QJsonObject{{"appId", ""}, {"traceId", "trc_bad"}},
+		QJsonObject{{"appId", " light-vs-dark"}, {"traceId", "trc_bad"}},
+		QJsonObject{{"appId", "light vs dark"}, {"traceId", "trc_bad"}},
+		QJsonObject{{"appId", QStringLiteral("light-vs-dark\n")}, {"traceId", "trc_bad"}},
+		QJsonObject{{"appId", QStringLiteral("light-vs-dark") + QChar(0x007f)}, {"traceId", "trc_bad"}},
+		QJsonObject{{"appId", QStringLiteral("light") + QChar(0x00a0) + QStringLiteral("dark")}, {"traceId", "trc_bad"}},
 		QJsonObject{{"appId", "light-vs-dark"}, {"traceId", "   "}},
+		QJsonObject{{"appId", "light-vs-dark"}, {"traceId", "trc_bad "}},
+		QJsonObject{{"appId", "light-vs-dark"}, {"traceId", "trc bad"}},
+		QJsonObject{{"appId", "light-vs-dark"}, {"traceId", QStringLiteral("trc\tbad")}},
+		QJsonObject{{"appId", "light-vs-dark"}, {"traceId", "trc_bad"}, {"otelTraceId", "00000000000000000000000000000000"}},
 		QJsonObject{{"appId", "light-vs-dark"}, {"traceId", "trc_bad"}, {"otelTraceId", "0123456789ABCDEF0123456789ABCDEF"}},
 		QJsonObject{{"appId", "light-vs-dark"}, {"traceId", "trc_bad"}, {"otelTraceId", "short"}},
 		QJsonObject{{"appId", "light-vs-dark"}, {"traceId", "trc_bad"}, {"otelTraceId", 123}},

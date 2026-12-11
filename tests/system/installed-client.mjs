@@ -313,6 +313,15 @@ void shown; void episode; void texts; void sent; void stopped; void more; void v
     assert.deepEqual(aide.connection.episode, { appId: 'light-vs-dark', traceId: 'trc_ep_2' })
     assert.equal('otelTraceId' in aide.connection.episode, false)
 
+    // Valid episode with otelTraceId: null (treated identically to absence) and non-White_Space U+FEFF.
+    peer.setHelloEpisode({ appId: 'light\ufeffdark', traceId: 'trc_ep_2_null', otelTraceId: null })
+    mark = peer.mark()
+    peer.replaceCogent()
+    await peer.hello({ from: mark })
+    await peer.until(() => aide.connection.episode?.traceId === 'trc_ep_2_null', { what: 'episode with null otelTraceId' })
+    assert.deepEqual(aide.connection.episode, { appId: 'light\ufeffdark', traceId: 'trc_ep_2_null' })
+    assert.equal('otelTraceId' in aide.connection.episode, false)
+
     // Cogent replacement clears previous episode before the replacement hello completes.
     const replaceIdx = seen.length
     peer.setHelloEpisode({ appId: 'light-vs-dark', traceId: 'trc_ep_2b' })
@@ -344,7 +353,20 @@ void shown; void episode; void texts; void sent; void stopped; void more; void v
       null,
       { appId: '', traceId: 'trc_bad' },
       { appId: '   ', traceId: 'trc_bad' },
+      { appId: ' light-vs-dark', traceId: 'trc_bad' },
+      { appId: 'light-vs-dark ', traceId: 'trc_bad' },
+      { appId: 'light vs dark', traceId: 'trc_bad' },
+      { appId: 'light-vs-dark\n', traceId: 'trc_bad' },
+      { appId: 'light-vs-dark\u0000', traceId: 'trc_bad' },
+      { appId: 'light-vs-dark\u007f', traceId: 'trc_bad' },
+      { appId: 'light\u00a0dark', traceId: 'trc_bad' },
       { appId: 'light-vs-dark', traceId: '' },
+      { appId: 'light-vs-dark', traceId: ' trc_bad' },
+      { appId: 'light-vs-dark', traceId: 'trc_bad ' },
+      { appId: 'light-vs-dark', traceId: 'trc bad' },
+      { appId: 'light-vs-dark', traceId: 'trc\tbad' },
+      { appId: 'light-vs-dark', traceId: 'trc\u001fbad' },
+      { appId: 'light-vs-dark', traceId: 'trc_bad', otelTraceId: '00000000000000000000000000000000' },
       { appId: 'light-vs-dark', traceId: 'trc_bad', otelTraceId: '0123456789ABCDEF0123456789ABCDEF' },
       { appId: 'light-vs-dark', traceId: 'trc_bad', otelTraceId: '0123456789abcdef' },
       { appId: 'light-vs-dark', traceId: 'trc_bad', otelTraceId: 'zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz' },

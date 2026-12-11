@@ -73,16 +73,28 @@ bool sameError(const std::optional<AideError>& one, const std::optional<AideErro
 	return one->kind == other->kind && one->message == other->message && one->data == other->data;
 }
 
+bool usableEpisodeId(const QString& id)
+{
+	if (id.isEmpty()) { return false; }
+	for (const QChar ch : id)
+	{
+		if (ch.isSpace() || ch.category() == QChar::Other_Control) { return false; }
+	}
+	return true;
+}
+
 bool usableOtelTraceId(const QString& id)
 {
 	if (id.size() != 32) { return false; }
+	bool nonZero = false;
 	for (const QChar ch : id)
 	{
 		const ushort code = ch.unicode();
 		const bool hex = (code >= '0' && code <= '9') || (code >= 'a' && code <= 'f');
 		if (!hex) { return false; }
+		if (code != '0') { nonZero = true; }
 	}
-	return true;
+	return nonZero;
 }
 
 std::optional<Episode> parseEpisode(const QJsonValue& value)
@@ -94,7 +106,7 @@ std::optional<Episode> parseEpisode(const QJsonValue& value)
 	if (!appIdValue.isString() || !traceIdValue.isString()) { return std::nullopt; }
 	const QString appId = appIdValue.toString();
 	const QString traceId = traceIdValue.toString();
-	if (appId.trimmed().isEmpty() || traceId.trimmed().isEmpty()) { return std::nullopt; }
+	if (!usableEpisodeId(appId) || !usableEpisodeId(traceId)) { return std::nullopt; }
 	std::optional<QString> otelTraceId;
 	const QJsonValue otelValue = object.value(QLatin1String("otelTraceId"));
 	if (!otelValue.isUndefined() && !otelValue.isNull())

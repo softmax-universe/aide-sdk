@@ -185,9 +185,10 @@ Result:
 when it has none), and `busy` whether the cogent is working on a message in it.
 
 `episode` is optional, and may be left out when the cogent does not bind the connection to an episode. `appId` and
-`traceId` are non-empty strings identifying the episode; `otelTraceId` is an optional 32-character lowercase hex W3C
-Trace ID. `episode` is additive: `0.6.0` peers ignore it, and clients ignore a missing or malformed `episode` without
-failing `hello`.
+`traceId` are non-empty identifier strings containing no Unicode `White_Space` or `Cc` control characters (leading,
+trailing, or internal); `otelTraceId` is an optional 32-character lowercase hex W3C Trace ID that must be nonzero (not
+`00000000000000000000000000000000`), and `null` is treated identically to absence. `episode` is additive: `0.6.0` peers
+ignore it, and clients ignore a missing or malformed `episode` without failing `hello`.
 
 After every `hello` the cogent sends `subscribe` again for each sensor it wants. The app drops all subscriptions
 when it sends a `hello` because the relay announced the cogent, and keeps them, for the sensors still registered, when it sends

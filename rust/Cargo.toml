@@ -1,6 +1,6 @@
 [package]
 name = "softmax-aide"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 description = "Native client for AIDE 2, with Softmax sign-in and workspace access"
 repository = "https://github.com/softmax-universe/aide-sdk"

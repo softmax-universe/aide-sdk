@@ -1215,7 +1215,7 @@ dependencies = [
 
 [[package]]
 name = "softmax-aide"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "futures-util",
  "reqwest",

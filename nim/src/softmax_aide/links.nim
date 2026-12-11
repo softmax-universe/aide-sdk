@@ -11,7 +11,7 @@
 ## first frame.
 
 import std/[algorithm, json, monotimes, options, sequtils, strutils, sysrand,
-  tables, times]
+  tables, times, unicode]
 import windy
 import workspaces
 
@@ -320,13 +320,28 @@ proc ask(link: AideLink, kind: CallKind, id, name, params: string) =
   link.transmit("{\"jsonrpc\":\"2.0\",\"id\":" & escapeJson(id) &
     ",\"method\":" & escapeJson(name) & ",\"params\":" & params & "}")
 
+proc isValidEpisodeId(id: string): bool =
+  if id.len == 0:
+    return false
+  for ch in id:
+    if ord(ch) <= 0x20 or ord(ch) == 0x7f:
+      return false
+  for r in id.runes:
+    let code = uint32(r)
+    if (code >= 0x80'u32 and code <= 0x9f'u32) or r.isWhiteSpace:
+      return false
+  true
+
 proc isValidOtelTraceId(id: string): bool =
   if id.len != 32:
     return false
+  var nonZero = false
   for ch in id:
     if ch notin {'0' .. '9', 'a' .. 'f'}:
       return false
-  true
+    if ch != '0':
+      nonZero = true
+  nonZero
 
 proc parseEpisode(node: JsonNode): Option[AideEpisode] =
   if node == nil or node.kind != JObject:
@@ -340,7 +355,7 @@ proc parseEpisode(node: JsonNode): Option[AideEpisode] =
   let
     appId = appIdNode.getStr
     traceId = traceIdNode.getStr
-  if appId.strip.len == 0 or traceId.strip.len == 0:
+  if not isValidEpisodeId(appId) or not isValidEpisodeId(traceId):
     return none(AideEpisode)
   var otelTraceId = none(string)
   let otelNode = node{"otelTraceId"}

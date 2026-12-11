@@ -482,11 +482,16 @@ pub struct AideEpisode {
     pub otel_trace_id: Option<String>,
 }
 
+fn episode_id_ok(id: &str) -> bool {
+    !id.is_empty() && !id.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+}
+
 fn otel_trace_id_ok(id: &str) -> bool {
     id.len() == 32
         && id
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        && id.bytes().any(|b| b != b'0')
 }
 
 impl AideEpisode {
@@ -500,8 +505,8 @@ impl AideEpisode {
     }
 
     pub(crate) fn is_valid(&self) -> bool {
-        !self.app_id.trim().is_empty()
-            && !self.trace_id.trim().is_empty()
+        episode_id_ok(&self.app_id)
+            && episode_id_ok(&self.trace_id)
             && self.otel_trace_id.as_deref().is_none_or(otel_trace_id_ok)
     }
 }
@@ -873,11 +878,12 @@ mod tests {
         );
 
         let null_otel = AideEpisode::from_value(&json!({
-            "appId": "light-vs-dark",
+            "appId": "light\u{feff}dark",
             "traceId": "trc_789",
             "otelTraceId": null
         }))
         .unwrap();
+        assert_eq!(null_otel.app_id, "light\u{feff}dark");
         assert_eq!(null_otel.otel_trace_id, None);
 
         for malformed in [
@@ -888,10 +894,23 @@ mod tests {
             json!(["light-vs-dark", "trc_1", "0123456789abcdef0123456789abcdef"]),
             json!({ "appId": "", "traceId": "trc_1" }),
             json!({ "appId": "   ", "traceId": "trc_1" }),
+            json!({ "appId": " app", "traceId": "trc_1" }),
+            json!({ "appId": "app ", "traceId": "trc_1" }),
+            json!({ "appId": "app id", "traceId": "trc_1" }),
+            json!({ "appId": "app\nid", "traceId": "trc_1" }),
+            json!({ "appId": "app\u{0000}id", "traceId": "trc_1" }),
+            json!({ "appId": "app\u{007f}id", "traceId": "trc_1" }),
+            json!({ "appId": "app\u{00a0}id", "traceId": "trc_1" }),
             json!({ "appId": "app", "traceId": "" }),
             json!({ "appId": "app", "traceId": "   " }),
+            json!({ "appId": "app", "traceId": " trc_1" }),
+            json!({ "appId": "app", "traceId": "trc_1 " }),
+            json!({ "appId": "app", "traceId": "trc 1" }),
+            json!({ "appId": "app", "traceId": "trc\t1" }),
+            json!({ "appId": "app", "traceId": "trc\u{001f}1" }),
             json!({ "appId": "app" }),
             json!({ "traceId": "trc_1" }),
+            json!({ "appId": "app", "traceId": "trc_1", "otelTraceId": "00000000000000000000000000000000" }),
             json!({ "appId": "app", "traceId": "trc_1", "otelTraceId": "0123456789ABCDEF0123456789ABCDEF" }),
             json!({ "appId": "app", "traceId": "trc_1", "otelTraceId": "0123456789abcdef" }),
             json!({ "appId": "app", "traceId": "trc_1", "otelTraceId": "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz" }),
