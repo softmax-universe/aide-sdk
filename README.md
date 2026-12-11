@@ -255,26 +255,32 @@ A sign-in saves there too. So signing in once, in any program built on any of th
 by its owner alone (`0600`, in a `0700` directory). A new credential for a server drops that server's cached
 player sessions, as the `softmax` command does.
 
-**The flow.** The client listens on a port of `127.0.0.1` and sends the browser to
-`<site>/cli-auth?callback=http://127.0.0.1:<port>/callback?state=<secret>&delivery=redirect`, where `<site>` is the
-server without its `/api`. Softmax signs the person in and redirects the browser to the callback with a one-time
-`code`. The client takes the first `GET /callback` that carries its `state`, a secret of 24 random bytes that no
-other page can know, and answers everything else 404, so nothing else on the machine can hand it a code. It
-exchanges the code at `POST <server>/observatory/credentials/auth-codes/exchange`, saves the credential, shows
-the browser a closing page and stops listening. It gives up after ten minutes. The credential is never sent
-anywhere but that server.
+**The flow.** Interactive sign-in uses the RFC 8628 Device Authorization Grant against `https://identity.softmax.com`
+(overridable with `SOFTMAX_IDENTITY_ISSUER`), using the public client `softmax-cli`, resource `https://softmax.com/api`,
+and scopes `openid profile email offline_access softmax:account cogents:converse`. The client posts to
+`${issuer}/device/authorize`, prints and opens `verification_uri_complete` (or `verification_uri`) alongside the
+`user_code`, and polls `${issuer}/token` (`grant_type=urn:ietf:params:oauth:grant-type:device_code`), respecting
+`interval`, backing off by `+5s` on `slow_down`, retrying `authorization_pending`, and failing cleanly on
+`access_denied`, `expired_token`, timeout, or cancellation. On completion it atomically saves the access token under
+`tokens` and its refresh metadata (`refresh_token`, `expires_at`, `issuer`, `client_id`, `resource`, `scope`) under
+`oauth_sessions` in `credentials.yaml` (`0600` in a `0700` directory). Expired access tokens refresh automatically via
+`grant_type=refresh_token` (persisting rotated refresh tokens under a cross-process `.credentials.lock`) before
+prompting again, while pre-existing static credentials in `tokens` continue to work unchanged.
 
 **Written twice, not four times.** The flow is implemented in the Rust crate and in the package's Node entry, the
 two that can host it without a new dependency. Both also ship it as a program, `softmax-sign-in`, and the Nim and
 Qt clients run that program instead of writing the flow again:
 
 ```text
-softmax-sign-in [--no-browser] [--sign-out]
+softmax-sign-in [--no-browser] [--sign-out] [--refresh] [--force]
 ```
 
-It opens the browser, prints the sign-in page's address as its first line, saves the credential and exits 0; on
-failure it says why and exits 1. `--no-browser` leaves opening the page to the caller, and `--sign-out` removes
-the saved credential. `SOFTMAX_API_URL` names the server. Get it either way: `npm install @softmax-universe/aide`
+When interactive sign-in is needed, it prints the verification URL as its first line and `Code: <user_code>` as its
+second line, opens the browser, saves the credential and OAuth session, and exits 0; if an expired refreshable session
+is already saved, it refreshes silently without prompting. On failure it says why and exits 1. `--no-browser` leaves
+opening the page to the caller, `--refresh` refreshes without prompting (exiting 1 if sign-in is required), `--force`
+starts a fresh Device Code flow, and `--sign-out` removes the saved credential. `SOFTMAX_API_URL` names the API server
+and `SOFTMAX_IDENTITY_ISSUER` overrides the identity issuer. Get it either way: `npm install @softmax-universe/aide`
 puts the Node one in `node_modules/.bin` (it needs Node 24 where it runs), and
 `cargo build --release --bin softmax-sign-in` in [rust](rust/) builds a self-contained one to ship beside an
 application. The two behave the same and each client's tests pass with either.
@@ -286,29 +292,37 @@ import { connectAide } from '@softmax-universe/aide'
 import { SoftmaxAccount } from '@softmax-universe/aide/node'
 
 const account = new SoftmaxAccount({ app: 'Example' }) // server: softmaxServer() unless given
-if (!account.token()) await account.signIn((url) => shell.openExternal(url)) // left out: the system's browser
+if (!(await account.validToken())) await account.signIn((url) => shell.openExternal(url)) // left out: the system's browser
 const { url } = await account.relayUrl(signal) // finds the workspace, and wakes it when it is stopped
-const aide = connectAide({ prepareUrl: () => url, credential: () => account.token() ?? '', app: { id: 'example' }, signal })
+const aide = connectAide({
+  prepareUrl: () => url,
+  credential: async () => (await account.validToken()) ?? '',
+  app: { id: 'example' },
+  signal,
+})
 account.forget() // signs out
 ```
 
-`account.fetch` is a `fetch` that carries the credential to `account.api` and refuses any other address, and
-`account.workspaces` is an `AideWorkspaceClient` over it. The same pieces are exported on their own: `signIn(options)`,
-`softmaxCredential()`, `saveCredential(token)`, `forgetCredential()`, `softmaxServer()` and `credentialsFile()`.
+`account.fetch` carries a valid credential (automatically refreshing an expired OAuth session) to `account.api` and
+refuses any other address, and `account.workspaces` is an `AideWorkspaceClient` over it. The same pieces are exported
+on their own: `signIn(options)`, `getValidCredential(options)`, `softmaxCredential()`, `readOAuthSession()`,
+`saveCredential(token)`, `saveOAuthSession(session)`, `forgetCredential()`, `softmaxServer()`,
+`softmaxIdentityIssuer()`, and `credentialsFile()`.
 
 **Rust** (the default `native-auth` feature):
 
 ```rust
 let endpoints = softmax_aide::Endpoints::default();
-let token = match softmax_aide::credentials::load(&endpoints) {
+let token = match softmax_aide::sign_in::refresh_credential(&http, &endpoints).await? {
     Some(token) => token,
     None => softmax_aide::sign_in::sign_in(&http, &endpoints, open_browser).await?, // saves it too
 };
 // softmax_aide::credentials::forget(&endpoints)? signs out.
 ```
 
-`sign_in::browser_sign_in` is the flow without the saving. `Endpoints::default()` reads `SOFTMAX_API_URL` like
-the other clients; `SOFTMAX_SITE` and `SOFTMAX_API` still set either part.
+`sign_in::sign_in_with_options` and `sign_in::device_sign_in` expose `DeviceCodeInfo` (`user_code`,
+`verification_uri`, `verification_uri_complete`) and explicit `SignInOptions`. `Endpoints::default()` reads
+`SOFTMAX_API_URL` like the other clients; `SOFTMAX_SITE` and `SOFTMAX_API` still set either part.
 
 **Nim.** `startSignIn()` runs the program and returns at once; `poll` it from the frame loop. The link asks for
 the credential again by itself, so a sign-in that ends needs no telling to it.
@@ -320,7 +334,7 @@ if link.connection.error.kind == "unauthorized" and signIn == nil:
 if signIn != nil and signIn.poll() != SigningIn:
   if signIn.state == SignInFailed: echo signIn.error
   signIn = nil
-# signIn.url is the page, once known, in case the browser did not open; signIn.cancel() gives up.
+# signIn.url and signIn.userCode are set once known; signIn.cancel() gives up.
 ```
 
 **Qt.** `SignIn` runs the program on the event loop.
@@ -330,6 +344,7 @@ if signIn != nil and signIn.poll() != SigningIn:
 
 auto* signIn = new softmax::aide::SignIn(this);
 connect(signIn, &softmax::aide::SignIn::urlReady, this, [](const QUrl& url) { /* in case the browser did not open */ });
+connect(signIn, &softmax::aide::SignIn::userCodeReady, this, [](const QString& code) { /* show user_code */ });
 connect(signIn, &softmax::aide::SignIn::finished, this, [](bool signedIn, const QString& error) { /* … */ });
 signIn->start(); // signIn->cancel() gives up
 ```
@@ -337,10 +352,11 @@ signIn->start(); // signIn->cancel() gives up
 Both find the program in `SOFTMAX_SIGN_IN`, else beside the application, else on the `PATH`, and report a failed
 sign-in when there is none. A Nim or Qt application that is distributed ships the program beside itself.
 
-**Tests.** [`tests/system/softmax-stand-in.mjs`](tests/system/softmax-stand-in.mjs) is a stand-in Softmax on a
-loopback port: the sign-in page, which approves at once and redirects to the callback, the code exchange, and the
-account's workspace. The Node, Nim and Qt sign-in tests run against it, with a scratch `SOFTMAX_CONFIG_DIR`; the
-Rust tests use their own scripted platform. None of them touches softmax.com or the real credentials file.
+**Tests.** [`tests/system/softmax-stand-in.mjs`](tests/system/softmax-stand-in.mjs) is a stand-in Softmax + Identity
+server on a loopback port: `/device/authorize`, `/device`, `/token` (Device Code + single-use `refresh_token`
+rotation), and the account's workspace API. The Node, Nim and Qt sign-in tests run against it, with a scratch
+`SOFTMAX_CONFIG_DIR` and `SOFTMAX_IDENTITY_ISSUER`; the Rust tests use their own scripted servers. None of them
+touches softmax.com, identity.softmax.com, or the real credentials file.
 
 ## Website sign-in
 

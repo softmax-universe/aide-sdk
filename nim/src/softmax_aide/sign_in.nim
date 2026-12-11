@@ -1,23 +1,36 @@
-## Signing in to Softmax from a program with a frame loop. The browser
-## sign-in is not written again here: this runs `softmax-sign-in`, the
-## program the Rust crate builds and the npm package installs, which saves
-## the credential where `softmaxCredential()` reads it. Nothing here blocks
-## a frame: start a sign-in, then `poll` it.
+## Signing in to Softmax from a program with a frame loop. The RFC 8628 Device
+## Code flow and automatic token refresh are not written again here: this runs
+## `softmax-sign-in`, the program the Rust crate builds and the npm package
+## installs, which saves the credential where `softmaxCredential()` reads it.
+## Nothing here blocks a frame: start a sign-in or refresh, then `poll` it.
 
-import std/[os, osproc, streams, strtabs, strutils]
+import std/[os, osproc, strtabs, strutils]
+when defined(posix):
+  import std/posix
+elif defined(windows):
+  import std/winlean
 import workspaces
 
 type
   SignInState* = enum
-    SigningIn    ## The person is in the browser.
+    SigningIn    ## Waiting for the person or an automatic token refresh.
     SignedIn     ## The credential is saved: `softmaxCredential()` has it.
     SignInFailed ## `error` says why.
   SignIn* = ref object
     process: Process
+    buf: string
     state*: SignInState
-    url*: string   ## The sign-in page, once known: show it, in case the
-                   ## browser did not open.
+    url*: string      ## The verification page, once known: show it, in case
+                      ## the browser did not open.
+    userCode*: string ## The Device Code `user_code` to enter or confirm, once
+                      ## known.
     error*: string
+
+when defined(windows):
+  proc peekNamedPipe(hNamedPipe: Handle, lpBuffer: pointer, nBufferSize: DWORD,
+      lpBytesRead: ptr DWORD, lpTotalBytesAvail: ptr DWORD,
+      lpBytesLeftThisMessage: ptr DWORD): WINBOOL {.
+      stdcall, dynlib: "kernel32", importc: "PeekNamedPipe".}
 
 proc signInProgram*(): string =
   ## The `softmax-sign-in` program to run: the one `SOFTMAX_SIGN_IN` names,
@@ -28,12 +41,60 @@ proc signInProgram*(): string =
     if not fileExists(result):
       result = findExe("softmax-sign-in")
 
-proc startSignIn*(server = softmaxServer(), openBrowser = true,
-    program = signInProgram()): SignIn =
-  ## Starts a browser sign-in to `server` and returns at once. Call `poll`
-  ## each frame until it is no longer `SigningIn`. A link that was refused
-  ## for want of a credential asks for it again by itself, so nothing else
-  ## needs telling.
+proc consumeLine(signIn: SignIn, rawLine: string) =
+  let line = rawLine.strip()
+  if line.len == 0:
+    return
+  if signIn.url.len == 0 and line.startsWith("http"):
+    signIn.url = line
+  elif signIn.userCode.len == 0 and line.startsWith("Code: "):
+    signIn.userCode = line[6 .. ^1].strip()
+  elif line == "Signed in to Softmax.":
+    discard
+  else:
+    if signIn.error.len > 0:
+      signIn.error.add "\n"
+    signIn.error.add line
+
+proc consumeBufferedLines(signIn: SignIn) =
+  while true:
+    let nl = signIn.buf.find('\n')
+    if nl < 0:
+      break
+    let line = signIn.buf[0 ..< nl]
+    signIn.buf.delete(0 .. nl)
+    signIn.consumeLine(line)
+
+proc drainOutput(signIn: SignIn) =
+  when defined(posix):
+    let fd = cint(signIn.process.outputHandle)
+    var chunk: array[4096, char]
+    while true:
+      let n = posix.read(fd, addr chunk[0], chunk.len)
+      if n > 0:
+        let start = signIn.buf.len
+        signIn.buf.setLen(start + int(n))
+        copyMem(addr signIn.buf[start], addr chunk[0], int(n))
+      else:
+        break
+    signIn.consumeBufferedLines()
+  elif defined(windows):
+    let handle = Handle(signIn.process.outputHandle)
+    var chunk: array[4096, char]
+    while true:
+      var avail: DWORD = 0
+      if peekNamedPipe(handle, nil, 0, nil, addr avail, nil) == 0 or avail == 0:
+        break
+      let want = DWORD(min(int(avail), chunk.len))
+      var got: DWORD = 0
+      if readFile(handle, addr chunk[0], want, addr got, nil) == 0 or got == 0:
+        break
+      let start = signIn.buf.len
+      signIn.buf.setLen(start + int(got))
+      copyMem(addr signIn.buf[start], addr chunk[0], int(got))
+    signIn.consumeBufferedLines()
+
+proc startHelper(server: string, args: seq[string], program: string): SignIn =
   if server.isRelay:
     raise newException(ValueError, "A relay has no sign-in: " & server)
   result = SignIn()
@@ -48,31 +109,48 @@ proc startSignIn*(server = softmaxServer(), openBrowser = true,
   environment["SOFTMAX_API_URL"] = server
   try:
     result.process = startProcess(program,
-      args = (if openBrowser: @[] else: @["--no-browser"]),
+      args = args,
       env = environment, options = {poStdErrToStdOut})
+    when defined(posix):
+      let fd = cint(result.process.outputHandle)
+      let flags = fcntl(fd, F_GETFL, 0)
+      if flags >= 0:
+        discard fcntl(fd, F_SETFL, flags or O_NONBLOCK)
   except OSError as error:
     result.state = SignInFailed
     result.error = "Couldn't run " & program & ": " & error.msg
 
+proc startSignIn*(server = softmaxServer(), openBrowser = true,
+    program = signInProgram()): SignIn =
+  ## Starts a sign-in (or silent refresh if an expired refreshable session is
+  ## saved) for `server` and returns at once. Call `poll` each frame until it
+  ## is no longer `SigningIn`. A link that was refused for want of a credential
+  ## asks for it again by itself, so nothing else needs telling.
+  startHelper(server, (if openBrowser: @[] else: @["--no-browser"]), program)
+
+proc startRefresh*(server = softmaxServer(), program = signInProgram()): SignIn =
+  ## Starts a non-blocking silent token refresh (`softmax-sign-in --refresh`)
+  ## without prompting the user. Poll until it is `SignedIn` (refreshed or
+  ## already valid) or `SignInFailed` (interactive sign-in is required).
+  startHelper(server, @["--refresh"], program)
+
 proc poll*(signIn: SignIn): SignInState =
   ## Where the sign-in is, without waiting for it.
   if signIn.state == SigningIn:
-    # The program's first line is the sign-in page.
-    if signIn.url.len == 0 and signIn.process.hasData:
-      let line = signIn.process.outputStream.readLine()
-      if line.startsWith("http"):
-        signIn.url = line
-      else:
-        signIn.error = line
+    signIn.drainOutput()
     let code = signIn.process.peekExitCode()
     if code != -1:
-      let said = signIn.process.outputStream.readAll().strip()
+      signIn.drainOutput()
+      if signIn.buf.len > 0:
+        signIn.consumeLine(signIn.buf)
+        signIn.buf.setLen(0)
       signIn.process.close()
       if code == 0:
         signIn.state = SignedIn
+        signIn.error = ""
       else:
         signIn.state = SignInFailed
-        signIn.error = strip(signIn.error & "\n" & said)
+        signIn.error = signIn.error.strip()
         if signIn.error.len == 0:
           signIn.error = "The sign-in failed"
   signIn.state

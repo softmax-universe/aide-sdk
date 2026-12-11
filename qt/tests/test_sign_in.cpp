@@ -1,7 +1,8 @@
-// Signing in against the stand-in Softmax every client's sign-in tests use
-// (`tests/system/softmax-stand-in.mjs`): the program is run, the browser is
-// sent to its page, and the credential it saves is the one this client reads.
-// The real softmax.com and the real credentials file are not touched.
+// Signing in against the stand-in Softmax + Identity server every client's
+// sign-in tests use (`tests/system/softmax-stand-in.mjs`): RFC 8628 Device
+// Code authorization, user code reporting, silent refresh of expired tokens,
+// cancellation, and shared credential storage. The real softmax.com,
+// identity.softmax.com, and real credentials file are never touched.
 //
 // Needs Node 24, and `npm ci` and `npm run build` at the repository root: the
 // sign-in program run is the npm package's. SOFTMAX_SIGN_IN names another to
@@ -13,7 +14,6 @@
 #include <QNetworkReply>
 #include <QProcess>
 #include <QTemporaryDir>
-#include <QUrlQuery>
 
 #include "softmax_aide/SignIn.h"
 #include "testing.h"
@@ -28,12 +28,14 @@ struct Ending
 	bool signedIn = false;
 	QString error;
 	QUrl url;
+	QString userCode;
 };
 
 // Records what a sign-in says.
 void watch(SignIn& signIn, Ending& ending)
 {
 	QObject::connect(&signIn, &SignIn::urlReady, [&ending](const QUrl& url) { ending.url = url; });
+	QObject::connect(&signIn, &SignIn::userCodeReady, [&ending](const QString& code) { ending.userCode = code; });
 	QObject::connect(&signIn, &SignIn::finished, [&ending](bool signedIn, const QString& error) {
 		ending.ended = true;
 		ending.signedIn = signedIn;
@@ -67,11 +69,15 @@ int main(int argc, char** argv)
 	settle([&standIn] { return standIn.canReadLine(); });
 	const QJsonObject said = QJsonDocument::fromJson(standIn.readLine()).object();
 	const QString server = said.value("server").toString();
+	const QString issuer = said.value("issuer").toString();
+	const QString seedRefresh = said.value("refreshToken").toString();
 	CHECK(server.endsWith("/api"));
+	CHECK(issuer.startsWith("http://127.0.0.1:"));
 
 	QTemporaryDir scratch;
 	qunsetenv("SOFTMAX_TOKEN");
 	qputenv("SOFTMAX_CONFIG_DIR", scratch.path().toUtf8());
+	qputenv("SOFTMAX_IDENTITY_ISSUER", issuer.toUtf8());
 	CHECK(softmaxCredential(server).isEmpty());
 	QNetworkAccessManager browser;
 
@@ -82,14 +88,16 @@ int main(int argc, char** argv)
 		signIn.start({server, false, program});
 		CHECK(signIn.running());
 		signIn.start({server, false, program}); // Ignored: one runs already.
-		settle([&ending] { return ending.url.isValid() || ending.ended; }, [&ending] { return ending.error; });
-		CHECK(ending.url.toString().startsWith(server.left(server.size() - 4) + "/cli-auth?"));
-		// The browser: the stand-in's page redirects to the program's callback.
-		QNetworkRequest request(ending.url);
-		request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
-		QNetworkReply* page = browser.get(request);
+		settle([&ending] { return (ending.url.isValid() && !ending.userCode.isEmpty()) || ending.ended; },
+			[&ending] { return ending.error; });
+		CHECK(ending.url.toString().startsWith(issuer + "/device?user_code="));
+		CHECK(ending.userCode.startsWith("SOFT-"));
+		CHECK(signIn.userCode() == ending.userCode);
+		// The browser: visiting the verification page approves the device code.
+		QNetworkReply* page = browser.get(QNetworkRequest(ending.url));
 		settle([&ending] { return ending.ended; }, [&ending] { return ending.error; });
 		CHECK(ending.signedIn);
+		CHECK(ending.error.isEmpty());
 		CHECK(!signIn.running());
 		settle([page] { return page->isFinished(); });
 		CHECK(page->readAll().contains("Signed in to Softmax"));
@@ -103,19 +111,45 @@ int main(int argc, char** argv)
 	}
 
 	{
-		// A sign-in given up takes its callback with it, and another can follow.
+		// Expired refreshable session refreshes silently without prompting a URL.
+		QFile creds(credentialsFile());
+		CHECK(creds.open(QIODevice::WriteOnly | QIODevice::Truncate));
+		const QString expiredYaml = QStringLiteral(
+			"tokens:\n"
+			"  '%1': 'expired-access'\n"
+			"oauth_sessions:\n"
+			"  '%1':\n"
+			"    access_token: 'expired-access'\n"
+			"    refresh_token: '%2'\n"
+			"    expires_at: 1000\n"
+			"    issuer: '%3'\n"
+			"    client_id: 'softmax-cli'\n"
+			"    resource: 'https://softmax.com/api'\n")
+										.arg(server, seedRefresh, issuer);
+		creds.write(expiredYaml.toUtf8());
+		creds.close();
+
+		SignIn signIn;
+		Ending ending;
+		watch(signIn, ending);
+		signIn.startRefresh({server, false, program});
+		settle([&ending] { return ending.ended; }, [&ending] { return ending.error; });
+		CHECK(ending.signedIn);
+		CHECK(!ending.url.isValid());
+		const QString refreshed = softmaxCredential(server);
+		CHECK(!refreshed.isEmpty() && refreshed != "expired-access");
+	}
+
+	{
+		// A sign-in given up stops cleanly, and another can follow.
 		SignIn signIn;
 		Ending ending;
 		watch(signIn, ending);
 		signIn.start({server, false, program});
 		settle([&ending] { return ending.url.isValid() || ending.ended; }, [&ending] { return ending.error; });
-		const QUrl callback(QUrlQuery(ending.url).queryItemValue("callback", QUrl::FullyDecoded) + "&code=late");
+		CHECK(ending.url.toString().startsWith(issuer + "/device?user_code="));
 		signIn.cancel();
 		CHECK(ending.ended && !ending.signedIn && ending.error.contains("cancelled"));
-		QNetworkReply* late = browser.get(QNetworkRequest(callback));
-		settle([late] { return late->isFinished(); });
-		CHECK(late->error() != QNetworkReply::NoError);
-		late->deleteLater();
 
 		ending = {};
 		signIn.start({server, false, program});
@@ -135,6 +169,6 @@ int main(int argc, char** argv)
 
 	standIn.kill();
 	standIn.waitForFinished();
-	std::printf("PASS sign-in: the program run, the page given, the credential saved and read, a sign-in given up\n");
+	std::printf("PASS sign-in: device code, user code, silent refresh, credential saved and read, cancellation\n");
 	return 0;
 }
