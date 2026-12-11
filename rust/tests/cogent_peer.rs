@@ -657,20 +657,31 @@ async fn hello_result_episode_lifecycle_and_validation() {
         })
     );
 
-    // (d) Malformed episode safely ignored without failing hello.
-    action_tx
-        .send(Action::SetEpisode(Some(json!({
+    // (d) Malformed episodes safely ignored without failing hello.
+    for bad in [
+        json!({
+            "appId": "light-vs-dark",
+            "traceId": "trc_bad",
+            "otelTraceId": "00000000000000000000000000000000"
+        }),
+        json!({
+            "appId": "light vs dark",
+            "traceId": "trc_bad"
+        }),
+        json!({
             "appId": "light-vs-dark",
             "traceId": "trc_bad",
             "otelTraceId": "NOT_VALID_HEX"
-        }))))
-        .unwrap();
-    action_tx.send(Action::Presence(true)).unwrap();
-    let c = connection(&aide, "malformed episode ignored", |c| {
-        c.ready && c.episode.is_none()
-    })
-    .await;
-    assert!(c.ready && c.episode.is_none());
+        }),
+    ] {
+        action_tx.send(Action::SetEpisode(Some(bad))).unwrap();
+        action_tx.send(Action::Presence(true)).unwrap();
+        let c = connection(&aide, "malformed episode ignored", |c| {
+            c.ready && c.episode.is_none()
+        })
+        .await;
+        assert!(c.ready && c.episode.is_none());
+    }
 
     // Restore valid episode, then test (e) presence loss + disconnect & reconnect with (c) omitted episode.
     action_tx

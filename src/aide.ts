@@ -249,6 +249,8 @@ const subprotocol = 'aide.2'
 const notifications: ReadonlySet<string> = new Set(['chat.message', 'chat.state', 'aide.presence'])
 const namePattern = /^[a-z][a-z0-9_]{0,63}$/
 const otelTraceIdPattern = /^[0-9a-f]{32}$/
+const zeroOtelTraceId = '00000000000000000000000000000000'
+const episodeIdInvalidPattern = /[\p{White_Space}\p{Cc}]/u
 const guideLimitBytes = 32 * 1024
 /** This side's own time limit on a request it made. The outcome is unknown after it. */
 const requestTimeoutMs = 30_000
@@ -269,13 +271,21 @@ const historyPage = 200
 const isObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value)
 
+const isEpisodeId = (value: unknown): value is string =>
+  typeof value === 'string' && value.length > 0 && !episodeIdInvalidPattern.test(value)
+
 function parseEpisode(value: unknown): AideEpisode | undefined {
   if (!isObject(value)) return undefined
   const { appId, traceId, otelTraceId } = value
-  if (typeof appId !== 'string' || !appId.trim()) return undefined
-  if (typeof traceId !== 'string' || !traceId.trim()) return undefined
+  if (!isEpisodeId(appId) || !isEpisodeId(traceId)) return undefined
   if (otelTraceId !== undefined && otelTraceId !== null) {
-    if (typeof otelTraceId !== 'string' || !otelTraceIdPattern.test(otelTraceId)) return undefined
+    if (
+      typeof otelTraceId !== 'string' ||
+      !otelTraceIdPattern.test(otelTraceId) ||
+      otelTraceId === zeroOtelTraceId
+    ) {
+      return undefined
+    }
     return { appId, traceId, otelTraceId }
   }
   return { appId, traceId }
